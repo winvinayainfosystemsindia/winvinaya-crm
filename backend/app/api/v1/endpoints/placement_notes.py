@@ -36,7 +36,7 @@ async def add_placement_note_with_attachments(
     content: str = Form(...),
     note_type: NoteType = Form(NoteType.GENERAL),
     is_pinned: bool = Form(False),
-    files: Optional[List[UploadFile]] = File(None),
+    files: List[UploadFile] = File(default=[]),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
