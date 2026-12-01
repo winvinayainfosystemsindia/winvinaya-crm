@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Quill from 'quill';
+import 'quill/dist/quill.snow.css';
 import { Box, styled, alpha } from '@mui/material';
 
 // Styled container wrapping Quill, implementing premium modern UI/UX
