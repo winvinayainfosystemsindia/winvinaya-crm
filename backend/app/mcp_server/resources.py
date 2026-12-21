@@ -91,6 +91,20 @@ GLOSSARY_DATA: dict[str, Any] = {
             ],
         },
         "notes": "Consent Management is only applicable when screening status is 'Completed'. For 'Rejected' and 'In Progress', check `others.reason` and `others.comments` using `aggregate_module_field`.",
+        "completed_expected_fields": [
+            "screened_by_id",
+            "status",
+            "consent_status (accepted/agreed with consent_at timestamp)",
+            "skills.technical_skills & skills.soft_skills",
+            "previous_training (plus training_details if attended_any_training=true, winvinaya_year/winvinaya_batch if is_winvinaya_student=true)",
+            "others.source_of_info",
+            "others.family_annual_income",
+            "others.ready_to_relocate_bangalore",
+            "others.comments",
+            "family_details (name, relation, 10-digit phone, occupation)",
+            "documents: resume, degree_qualification, and disability_certificate (if candidate is disabled)",
+            "dynamic_fields (entity_type='screening', is_required=true)",
+        ],
     },
 }
 

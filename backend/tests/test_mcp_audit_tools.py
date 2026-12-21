@@ -249,11 +249,23 @@ async def seeded_env():
                 status="Selected",
                 consent_status="agreed",
                 consent_at=now,
-                skills={"communication": "good"},
-                previous_training={"attended": "no"},
-                documents_upload={"id_proof": "uploaded"},
-                family_details=[{"name": "Father", "relation": "father"}],
-                others={"willing_for_training": "Yes", "comments": "All verified"},
+                skills={"technical_skills": ["Excel"], "soft_skills": ["Communication"]},
+                previous_training={"attended_any_training": False, "is_winvinaya_student": False},
+                documents_upload={
+                    "resume": True,
+                    "disability_certificate": True,
+                    "degree_qualification": True,
+                },
+                family_details=[
+                    {"name": "Father", "relation": "father", "phone": "9876543210", "occupation": "Salaried"}
+                ],
+                others={
+                    "willing_for_training": "Yes",
+                    "ready_to_relocate_bangalore": True,
+                    "source_of_info": "LinkedIn",
+                    "family_annual_income": "250000",
+                    "comments": "All verified",
+                },
             )
         )
         db.add(
@@ -531,9 +543,11 @@ async def test_get_candidate_profile_exposes_screened_by_and_full_attribution(se
     assert scr["screened_by_id"] == rathna.id
     assert scr["screened_by_name"] == "Rathna Devi"
     assert scr["screened_by_email"] == "rathna@winvinaya.com"
-    assert scr["family_details"] == [{"name": "Father", "relation": "father"}]
-    assert scr["documents_upload"] == {"id_proof": "uploaded"}
-    assert scr["previous_training"] == {"attended": "no"}
+    assert scr["family_details"] == [
+        {"name": "Father", "relation": "father", "phone": "9876543210", "occupation": "Salaried"}
+    ]
+    assert scr["documents_upload"]["resume"] is True
+    assert scr["previous_training"]["attended_any_training"] is False
     assert scr["consent_at"] is not None
 
     assert profile["sourcing_assignment"]["assigned_to_name"] == "Rathna Devi"
@@ -889,16 +903,177 @@ async def test_aggregate_module_field_full_dataset_over_50_rejected(seeded_env):
 async def test_mcp_version_and_health_tool_inventory():
     import json
 
-    assert mcp_settings.SERVER_VERSION == "1.3.0"
+    assert mcp_settings.SERVER_VERSION == "1.4.0"
     resp = await mcp_health()
     body = json.loads(resp.body.decode("utf-8"))
-    assert body["version"] == "1.3.0"
+    assert body["version"] == "1.4.0"
     assert body["tool_count"] == 27
     assert "aggregate_module_field" in body["tools"]
     assert "audit_module_data" in body["tools"]
     assert "list_module_records" in body["tools"]
     assert "list_staff_users" in body["tools"]
     assert "get_activity_audit_logs" in body["tools"]
+
+
+@pytest.mark.asyncio
+async def test_completed_and_selected_screening_field_level_completeness(seeded_env):
+    """Verify exact field-by-field completeness audit for Completed & Selected screening records."""
+    db = seeded_env["db"]
+    admin = seeded_env["admin"]
+    rathna = seeded_env["rathna"]
+    mari = seeded_env["mari"]
+    now = datetime.now(timezone.utc)
+
+    # 1. Non-disabled Completed candidate with ALL fields filled (no disability cert required)
+    c_nondis_clean = Candidate(
+        name="Complete NonDisabled",
+        gender="Male",
+        email="comp_clean@example.com",
+        phone="9111111111",
+        pincode="560001",
+        city="Bengaluru",
+        district="Bengaluru Urban",
+        state="Karnataka",
+        disability_details={"is_disabled": False},
+    )
+    # 2. Disabled Completed candidate missing several specific fields,
+    #    with resume ONLY in CandidateDocument table (documents_upload.resume is False)
+    c_dis_inc = Candidate(
+        name="Incomplete Disabled",
+        gender="Female",
+        email="comp_inc@example.com",
+        phone="9222222222",
+        pincode="600001",
+        city="Chennai",
+        district="Chennai",
+        state="Tamil Nadu",
+        disability_details={"is_disabled": True, "disability_type": "Visual"},
+    )
+    db.add_all([c_nondis_clean, c_dis_inc])
+    await db.flush()
+
+    db.add(
+        CandidateDocument(
+            candidate_id=c_dis_inc.id,
+            document_type="resume",
+            document_name="inc_resume.pdf",
+            file_path="/uploads/inc_resume.pdf",
+            file_size=5000,
+            mime_type="application/pdf",
+            document_source="candidate",
+            is_active=True,
+        )
+    )
+    db.add(
+        CandidateScreening(
+            candidate_id=c_nondis_clean.id,
+            screened_by_id=rathna.id,
+            status="Completed",
+            consent_status="Accepted",
+            consent_at=now,
+            skills={"technical_skills": ["Python"], "soft_skills": ["Teamwork"]},
+            previous_training={"attended_any_training": False, "is_winvinaya_student": False},
+            documents_upload={
+                "resume": True,
+                "disability_certificate": False,
+                "degree_qualification": True,
+            },
+            family_details=[
+                {"name": "Mother", "relation": "Mother", "phone": "9888877777", "occupation": "Teacher"}
+            ],
+            others={
+                "willing_for_training": "Yes",
+                "ready_to_relocate_bangalore": False,
+                "source_of_info": "NGO Partner",
+                "family_annual_income": "180000",
+                "comments": "Ready for counseling",
+            },
+        )
+    )
+    db.add(
+        CandidateScreening(
+            candidate_id=c_dis_inc.id,
+            screened_by_id=mari.id,
+            status="Completed",
+            consent_status="Pending",  # consent_pending_not_accepted
+            skills={"technical_skills": [], "soft_skills": ["Communication"]},  # missing_technical_skills
+            previous_training={
+                "attended_any_training": True,
+                "training_details": "",  # missing_previous_training_details
+                "is_winvinaya_student": True,
+                "winvinaya_year": "",  # missing_winvinaya_student_details
+                "winvinaya_batch": "",
+            },
+            documents_upload={
+                "resume": False,  # satisfied by CandidateDocument!
+                "disability_certificate": False,  # doc_missing_disability_certificate
+                "degree_qualification": False,  # doc_missing_degree_qualification
+            },
+            family_details=[
+                {"name": "Father", "relation": "Father", "phone": "12345", "occupation": ""}
+            ],
+            others={
+                # missing willing_for_training (required dynamic field)
+                "ready_to_relocate_bangalore": True,
+                "source_of_info": "",  # missing_source_of_info
+                "family_annual_income": "",  # missing_family_annual_income
+                "comments": "",  # missing_comments
+            },
+        )
+    )
+    await db.commit()
+
+    # Check audit_module_data(module="screening", status="Completed,Selected")
+    audit = await AuditModuleDataTool().execute(
+        {"module": "screening", "status": "Completed,Selected"},
+        db,
+        admin,
+    )
+    assert audit.success is True
+    summary = audit.data["overall_summary"]
+    # c1 (Selected, clean), c2 (Selected, incomplete), c_nondis_clean (Completed, clean), c_dis_inc (Completed, incomplete)
+    assert summary["total_records"] == 4
+    assert summary["clean_records"] == 2
+    assert summary["records_with_issues"] == 2
+    assert "missing_by_field" in summary
+    assert summary["missing_by_field"]["source_of_info"]["missing_count"] == 2
+    assert summary["missing_by_field"]["doc_degree_qualification"]["missing_count"] == 2
+
+    flagged = {f["field_snapshot"]["candidate_name"]: f for f in audit.data["flagged_records"]}
+    assert "Complete NonDisabled" not in flagged  # disability cert NOT required for non-disabled
+    inc_issues = set(flagged["Incomplete Disabled"]["issues"])
+    assert "consent_pending_not_accepted" in inc_issues
+    assert "missing_technical_skills" in inc_issues
+    assert "missing_soft_skills" not in inc_issues
+    assert "missing_previous_training_details" in inc_issues
+    assert "missing_winvinaya_student_details" in inc_issues
+    assert "missing_source_of_info" in inc_issues
+    assert "missing_family_annual_income" in inc_issues
+    assert "missing_comments" in inc_issues
+    assert "family_member_missing_or_invalid_phone" in inc_issues
+    assert "family_member_missing_occupation" in inc_issues
+    assert "doc_missing_disability_certificate" in inc_issues
+    assert "doc_missing_degree_qualification" in inc_issues
+    assert "doc_missing_resume" not in inc_issues  # satisfied by active CandidateDocument!
+    assert "missing_required_field:willing_for_training" in inc_issues
+
+    # Check already-cached get_screening_funnel tool
+    funnel = await GetScreeningFunnelTool().execute({}, db, admin)
+    assert funnel.success is True
+    f_data, _ = cap_rows_and_count(funnel.data, max_rows=50)
+    cs = f_data["completed_selected_completeness"]
+    assert cs["total_completed_and_selected"] == 4
+    assert cs["fully_complete_count"] == 2
+    assert cs["incomplete_count"] == 2
+    assert cs["counseling_selected_count"] == 1  # c1 has CandidateCounseling.status == 'selected'
+    assert cs["completeness_rate_pct"] == 50.0
+    assert "doc_degree_qualification" in cs["missing_by_field"]
+    assert "doc_missing_disability_certificate" in cs["issue_counts"]
+
+    cs_staff = {r["staff_name"]: r for r in f_data["completed_selected_completeness_by_staff"]}
+    assert cs_staff["Rathna Devi"]["fully_complete_count"] == 2
+    assert cs_staff["Rathna Devi"]["incomplete_count"] == 0
+    assert cs_staff["Mari Muthu"]["incomplete_count"] == 2
 
 
 @pytest.mark.asyncio

@@ -547,9 +547,10 @@ class GetScreeningFunnelTool(BaseTool):
             "screening status breakdown, consent breakdown, counseling status breakdown, per-staff breakdowns "
             "(`screening_by_staff` and `counseling_by_staff`), full-dataset Reason / Classification breakdowns "
             "(`screening_by_reason`, `rejected_reason_summary`, `rejected_reason_by_staff`, and "
-            "`in_progress_reason_by_staff`), AND full-dataset unscreened/not-screened breakdowns "
-            "(`unscreened_summary` with registration dates, months, age buckets, assigned vs unassigned counts, "
-            "and `unscreened_by_staff`)."
+            "`in_progress_reason_by_staff`), full-dataset unscreened/not-screened breakdowns "
+            "(`unscreened_summary` and `unscreened_by_staff`), AND full-dataset field-level completeness audits "
+            "for all Completed & Selected screening records (`completed_selected_completeness` and "
+            "`completed_selected_completeness_by_staff`)."
         ),
         category="candidate",
         is_read_only=True,
@@ -994,6 +995,137 @@ class GetScreeningFunnelTool(BaseTool):
                 )
             unscreened_by_staff.sort(key=lambda x: x["total_unscreened"], reverse=True)
 
+            # Full-dataset field-level completeness audit for all Completed & Selected screening records
+            from app.ai.mcp.tools.audit_tools import (
+                _load_dynamic_fields,
+                evaluate_screening_record,
+                summarize_screening_field_completeness,
+            )
+
+            cs_req_dyn, cs_opt_dyn = await _load_dynamic_fields(db, "screening")
+            cs_user = aliased(User)
+            cs_rows = (
+                await db.execute(
+                    select(
+                        CandidateScreening,
+                        Candidate.disability_details,
+                        cs_user.full_name,
+                        cs_user.email,
+                        CandidateCounseling.status,
+                    )
+                    .join(Candidate, Candidate.id == CandidateScreening.candidate_id)
+                    .outerjoin(cs_user, cs_user.id == CandidateScreening.screened_by_id)
+                    .outerjoin(
+                        CandidateCounseling,
+                        and_(
+                            CandidateCounseling.candidate_id == CandidateScreening.candidate_id,
+                            CandidateCounseling.is_deleted == False,
+                        ),
+                    )
+                    .where(
+                        and_(
+                            *scr_cond,
+                            func.lower(func.coalesce(CandidateScreening.status, "")).in_(["completed", "selected"]),
+                        )
+                    )
+                )
+            ).all()
+
+            cs_cand_ids = list({r[0].candidate_id for r in cs_rows})
+            cs_doc_map: dict[int, set[str]] = {}
+            if cs_cand_ids:
+                cs_doc_rows = (
+                    await db.execute(
+                        select(CandidateDocument.candidate_id, CandidateDocument.document_type).where(
+                            and_(
+                                CandidateDocument.candidate_id.in_(cs_cand_ids),
+                                CandidateDocument.is_deleted == False,
+                                CandidateDocument.is_active == True,
+                            )
+                        )
+                    )
+                ).all()
+                for d_cid, d_type in cs_doc_rows:
+                    if d_type:
+                        cs_doc_map.setdefault(d_cid, set()).add(str(d_type).strip().lower())
+
+            cs_by_status: dict[str, int] = {}
+            cs_issue_counts: dict[str, int] = {}
+            cs_field_checks: list[dict[str, str]] = []
+            cs_staff_map: dict[Any, dict[str, Any]] = {}
+            cs_coun_selected = 0
+            cs_complete = 0
+            cs_incomplete = 0
+
+            for scr_obj, c_dis, s_uname, s_uemail, coun_st in cs_rows:
+                st_label = scr_obj.status or "Completed"
+                cs_by_status[st_label] = cs_by_status.get(st_label, 0) + 1
+                if (coun_st or "").strip().lower() == "selected":
+                    cs_coun_selected += 1
+
+                issues, fchecks = evaluate_screening_record(
+                    scr_obj,
+                    c_dis,
+                    cs_doc_map.get(scr_obj.candidate_id, set()),
+                    cs_req_dyn,
+                    cs_opt_dyn,
+                )
+                cs_field_checks.append(fchecks)
+
+                s_name = s_uname or (
+                    "Unattributed (NULL)" if scr_obj.screened_by_id is None else f"User #{scr_obj.screened_by_id}"
+                )
+                s_key = (scr_obj.screened_by_id, s_name, s_uemail)
+                s_entry = cs_staff_map.setdefault(
+                    s_key,
+                    {
+                        "staff_id": scr_obj.screened_by_id,
+                        "staff_name": s_name,
+                        "staff_email": s_uemail,
+                        "total_records": 0,
+                        "fully_complete_count": 0,
+                        "incomplete_count": 0,
+                        "completeness_rate_pct": 0.0,
+                        "issue_breakdown": {},
+                    },
+                )
+                s_entry["total_records"] += 1
+                if issues:
+                    cs_incomplete += 1
+                    s_entry["incomplete_count"] += 1
+                    for iss in issues:
+                        cs_issue_counts[iss] = cs_issue_counts.get(iss, 0) + 1
+                        s_entry["issue_breakdown"][iss] = s_entry["issue_breakdown"].get(iss, 0) + 1
+                else:
+                    cs_complete += 1
+                    s_entry["fully_complete_count"] += 1
+
+            cs_total = len(cs_rows)
+            completed_selected_completeness = {
+                "total_completed_and_selected": cs_total,
+                "by_status": cs_by_status,
+                "counseling_selected_count": cs_coun_selected,
+                "fully_complete_count": cs_complete,
+                "incomplete_count": cs_incomplete,
+                "completeness_rate_pct": round((cs_complete / cs_total) * 100.0, 1) if cs_total > 0 else 100.0,
+                "missing_by_field": summarize_screening_field_completeness(cs_field_checks),
+                "issue_counts": dict(sorted(cs_issue_counts.items(), key=lambda kv: kv[1], reverse=True)),
+            }
+
+            completed_selected_completeness_by_staff = []
+            for s_entry in cs_staff_map.values():
+                tot = s_entry["total_records"]
+                s_entry["completeness_rate_pct"] = (
+                    round((s_entry["fully_complete_count"] / tot) * 100.0, 1) if tot > 0 else 100.0
+                )
+                s_entry["issue_breakdown"] = dict(
+                    sorted(s_entry["issue_breakdown"].items(), key=lambda kv: kv[1], reverse=True)
+                )
+                completed_selected_completeness_by_staff.append(s_entry)
+            completed_selected_completeness_by_staff.sort(
+                key=lambda x: (x["incomplete_count"], x["total_records"]), reverse=True
+            )
+
             return ToolResult(
                 success=True,
                 message=(
@@ -1016,6 +1148,8 @@ class GetScreeningFunnelTool(BaseTool):
                     "in_progress_reason_by_staff": in_progress_reason_by_staff,
                     "unscreened_summary": unscreened_summary,
                     "unscreened_by_staff": unscreened_by_staff,
+                    "completed_selected_completeness": completed_selected_completeness,
+                    "completed_selected_completeness_by_staff": completed_selected_completeness_by_staff,
                 },
             )
         except Exception as e:

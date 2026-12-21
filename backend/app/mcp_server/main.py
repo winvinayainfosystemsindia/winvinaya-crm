@@ -122,9 +122,12 @@ async def _dispatch_jsonrpc_message(
                         "and `get_activity_audit_logs`. "
                         "`get_screening_funnel` also returns `screening_by_reason`, "
                         "`rejected_reason_summary`, `rejected_reason_by_staff`, "
-                        "`in_progress_reason_by_staff`, `unscreened_summary`, and `unscreened_by_staff`. "
-                        "Use `search_candidates(screening_status='not_screened', assignment_status='assigned'|'unassigned')` "
-                        "or module `'unscreened_candidates'` for individual not-screened candidate lists with registration dates."
+                        "`in_progress_reason_by_staff`, `unscreened_summary`, `unscreened_by_staff`, "
+                        "`completed_selected_completeness`, and `completed_selected_completeness_by_staff`. "
+                        "Use `audit_module_data(module='screening', status='Completed,Selected')` for "
+                        "per-candidate missing fields, or `search_candidates(screening_status='not_screened', "
+                        "assignment_status='assigned'|'unassigned')` / module `'unscreened_candidates'` for "
+                        "not-screened candidate lists with registration dates."
                     ),
                 },
             }, session_id

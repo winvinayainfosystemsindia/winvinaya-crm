@@ -376,7 +376,22 @@ def _check_dynamic_fields(
             issues.append(f"placeholder_value:{df.name}")
 
 
-async def _load_required_dynamic_fields(db: "AsyncSession", entity_type: str) -> list[DynamicField]:
+def _is_candidate_disabled(disability_details: Any) -> bool:
+    if not isinstance(disability_details, dict):
+        return False
+    is_dis = str(disability_details.get("is_disabled", "")).strip().lower()
+    if is_dis == "true":
+        return True
+    if not _is_empty(disability_details.get("disability_type")):
+        return True
+    if not _is_empty(disability_details.get("type")):
+        return True
+    return False
+
+
+async def _load_dynamic_fields(
+    db: "AsyncSession", entity_type: str
+) -> tuple[list[DynamicField], list[DynamicField]]:
     rows = (
         await db.execute(
             select(DynamicField)
@@ -384,13 +399,312 @@ async def _load_required_dynamic_fields(db: "AsyncSession", entity_type: str) ->
                 and_(
                     DynamicField.entity_type == entity_type,
                     DynamicField.is_deleted == False,
-                    DynamicField.is_required == True,
                 )
             )
             .order_by(DynamicField.order.asc(), DynamicField.id.asc())
         )
     ).scalars().all()
-    return list(rows)
+    required = [df for df in rows if df.is_required]
+    optional = [df for df in rows if not df.is_required]
+    return required, optional
+
+
+async def _load_required_dynamic_fields(db: "AsyncSession", entity_type: str) -> list[DynamicField]:
+    required, _ = await _load_dynamic_fields(db, entity_type)
+    return required
+
+
+def evaluate_screening_record(
+    scr: CandidateScreening,
+    candidate_disability_details: Any,
+    uploaded_doc_types: set[str],
+    required_dyn_fields: list[DynamicField],
+    optional_dyn_fields: list[DynamicField] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """
+    Evaluate a single CandidateScreening record against all real Screening form fields.
+    Returns (issues, field_checks) where field_checks[key] is one of:
+      'filled' | 'missing' | 'placeholder' | 'invalid' | 'not_applicable'
+    """
+    issues: list[str] = []
+    field_checks: dict[str, str] = {}
+
+    if scr.screened_by_id is None:
+        issues.append("missing_screened_by")
+        field_checks["screened_by"] = "missing"
+    else:
+        field_checks["screened_by"] = "filled"
+
+    if _is_empty(scr.status):
+        issues.append("missing_status")
+        field_checks["status"] = "missing"
+    elif _is_placeholder(scr.status):
+        issues.append("placeholder_value:status")
+        field_checks["status"] = "placeholder"
+    else:
+        field_checks["status"] = "filled"
+
+    others_dict = scr.others if isinstance(scr.others, dict) else {}
+    reason = others_dict.get("reason")
+    comments = others_dict.get("comments")
+    st_norm = (scr.status or "").strip().lower()
+
+    if st_norm == "rejected":
+        _check_field_value(issues, "reason", reason)
+        field_checks["reason"] = (
+            "missing" if _is_empty(reason) else ("placeholder" if _is_placeholder(reason) else "filled")
+        )
+        if not _is_empty(reason) and str(reason).strip().lower() in VALID_SCREENING_IN_PROGRESS_REASONS:
+            issues.append("mismatched_reason_for_rejected_status")
+            field_checks["reason"] = "invalid"
+        _check_field_value(issues, "comments", comments)
+        field_checks["comments"] = (
+            "missing" if _is_empty(comments) else ("placeholder" if _is_placeholder(comments) else "filled")
+        )
+        return issues, field_checks
+
+    if st_norm in ("in progress", "in_progress"):
+        _check_field_value(issues, "reason", reason)
+        field_checks["reason"] = (
+            "missing" if _is_empty(reason) else ("placeholder" if _is_placeholder(reason) else "filled")
+        )
+        if not _is_empty(reason) and str(reason).strip().lower() in VALID_SCREENING_REJECTED_REASONS:
+            issues.append("mismatched_reason_for_in_progress_status")
+            field_checks["reason"] = "invalid"
+        _check_field_value(issues, "comments", comments)
+        field_checks["comments"] = (
+            "missing" if _is_empty(comments) else ("placeholder" if _is_placeholder(comments) else "filled")
+        )
+        return issues, field_checks
+
+    # Completed / Selected / Pending / blank — full Screening form completeness audit
+    # 1. Consent
+    c_status = (scr.consent_status or "").strip().lower()
+    if _is_empty(scr.consent_status):
+        issues.append("missing_consent_status")
+        field_checks["consent_status"] = "missing"
+    elif _is_placeholder(scr.consent_status):
+        issues.append("placeholder_value:consent_status")
+        field_checks["consent_status"] = "placeholder"
+    elif c_status == "pending":
+        issues.append("consent_pending_not_accepted")
+        field_checks["consent_status"] = "invalid"
+    elif c_status in ("agreed", "accepted", "given", "yes"):
+        if scr.consent_at is None:
+            issues.append("consent_missing_timestamp")
+            field_checks["consent_status"] = "invalid"
+        else:
+            field_checks["consent_status"] = "filled"
+    else:
+        field_checks["consent_status"] = "filled"
+
+    # 2. Skills (JSON)
+    skills = scr.skills
+    if _is_empty(skills):
+        issues.append("missing_skills")
+        field_checks["skills"] = "missing"
+    else:
+        field_checks["skills"] = "filled"
+        if isinstance(skills, dict) and ("technical_skills" in skills or "soft_skills" in skills):
+            tech = skills.get("technical_skills")
+            soft = skills.get("soft_skills")
+            if _is_empty(tech):
+                issues.append("missing_technical_skills")
+                field_checks["technical_skills"] = "missing"
+            else:
+                field_checks["technical_skills"] = "filled"
+            if _is_empty(soft):
+                issues.append("missing_soft_skills")
+                field_checks["soft_skills"] = "missing"
+            else:
+                field_checks["soft_skills"] = "filled"
+
+    # 3. Previous Training (JSON)
+    prev_tr = scr.previous_training
+    if _is_empty(prev_tr):
+        issues.append("missing_previous_training")
+        field_checks["previous_training"] = "missing"
+    else:
+        field_checks["previous_training"] = "filled"
+        if isinstance(prev_tr, dict):
+            if prev_tr.get("attended_any_training"):
+                td = prev_tr.get("training_details")
+                if _is_empty(td) or _is_placeholder(td):
+                    issues.append("missing_previous_training_details")
+                    field_checks["previous_training_details"] = "missing" if _is_empty(td) else "placeholder"
+                else:
+                    field_checks["previous_training_details"] = "filled"
+            if prev_tr.get("is_winvinaya_student"):
+                wy = prev_tr.get("winvinaya_year")
+                wb = prev_tr.get("winvinaya_batch")
+                if _is_empty(wy) or _is_empty(wb):
+                    issues.append("missing_winvinaya_student_details")
+                    field_checks["winvinaya_student_details"] = "missing"
+                else:
+                    field_checks["winvinaya_student_details"] = "filled"
+
+    # 4. Logistics, Discovery & Comments (others JSON)
+    source_of_info = others_dict.get("source_of_info")
+    if _is_empty(source_of_info):
+        issues.append("missing_source_of_info")
+        field_checks["source_of_info"] = "missing"
+    elif _is_placeholder(source_of_info):
+        issues.append("placeholder_value:source_of_info")
+        field_checks["source_of_info"] = "placeholder"
+    else:
+        field_checks["source_of_info"] = "filled"
+
+    family_income = others_dict.get("family_annual_income")
+    if _is_empty(family_income):
+        issues.append("missing_family_annual_income")
+        field_checks["family_annual_income"] = "missing"
+    elif _is_placeholder(family_income):
+        issues.append("placeholder_value:family_annual_income")
+        field_checks["family_annual_income"] = "placeholder"
+    else:
+        field_checks["family_annual_income"] = "filled"
+
+    if _is_empty(comments):
+        issues.append("missing_comments")
+        field_checks["comments"] = "missing"
+    elif _is_placeholder(comments):
+        issues.append("placeholder_value:comments")
+        field_checks["comments"] = "placeholder"
+    else:
+        field_checks["comments"] = "filled"
+
+    if "ready_to_relocate_bangalore" not in others_dict or others_dict.get("ready_to_relocate_bangalore") is None:
+        issues.append("missing_ready_to_relocate_bangalore")
+        field_checks["ready_to_relocate_bangalore"] = "missing"
+    else:
+        field_checks["ready_to_relocate_bangalore"] = "filled"
+
+    # 5. Family Details (JSON list)
+    fam = scr.family_details
+    if _is_empty(fam):
+        issues.append("missing_family_details")
+        field_checks["family_details"] = "missing"
+    else:
+        field_checks["family_details"] = "filled"
+        if isinstance(fam, list):
+            dict_members = [m for m in fam if isinstance(m, dict)]
+            if dict_members:
+                miss_name = False
+                miss_rel = False
+                bad_phone = False
+                miss_occ = False
+                for m in dict_members:
+                    if _is_empty(m.get("name")) or _is_placeholder(m.get("name")):
+                        miss_name = True
+                    if _is_empty(m.get("relation")):
+                        miss_rel = True
+                    raw_phone = str(m.get("phone") or "").strip()
+                    digits = "".join(ch for ch in raw_phone if ch.isdigit())
+                    if not digits or len(digits) != 10:
+                        bad_phone = True
+                    if _is_empty(m.get("occupation")) or _is_placeholder(m.get("occupation")):
+                        miss_occ = True
+                if miss_name:
+                    issues.append("family_member_missing_name")
+                    field_checks["family_member_name"] = "missing"
+                else:
+                    field_checks["family_member_name"] = "filled"
+                if miss_rel:
+                    issues.append("family_member_missing_relation")
+                    field_checks["family_member_relation"] = "missing"
+                else:
+                    field_checks["family_member_relation"] = "filled"
+                if bad_phone:
+                    issues.append("family_member_missing_or_invalid_phone")
+                    field_checks["family_member_phone"] = "invalid"
+                else:
+                    field_checks["family_member_phone"] = "filled"
+                if miss_occ:
+                    issues.append("family_member_missing_occupation")
+                    field_checks["family_member_occupation"] = "missing"
+                else:
+                    field_checks["family_member_occupation"] = "filled"
+
+    # 6. Documents (documents_upload JSON OR active CandidateDocument records)
+    docs = scr.documents_upload if isinstance(scr.documents_upload, dict) else {}
+    has_resume = bool(docs.get("resume")) or ("resume" in uploaded_doc_types)
+    has_degree = (
+        bool(docs.get("degree_qualification"))
+        or ("degree_certificate" in uploaded_doc_types)
+        or ("degree_qualification" in uploaded_doc_types)
+    )
+    if has_resume:
+        field_checks["doc_resume"] = "filled"
+    else:
+        issues.append("doc_missing_resume")
+        field_checks["doc_resume"] = "missing"
+
+    if has_degree:
+        field_checks["doc_degree_qualification"] = "filled"
+    else:
+        issues.append("doc_missing_degree_qualification")
+        field_checks["doc_degree_qualification"] = "missing"
+
+    if _is_candidate_disabled(candidate_disability_details):
+        has_dis_cert = bool(docs.get("disability_certificate")) or ("disability_certificate" in uploaded_doc_types)
+        if has_dis_cert:
+            field_checks["doc_disability_certificate"] = "filled"
+        else:
+            issues.append("doc_missing_disability_certificate")
+            field_checks["doc_disability_certificate"] = "missing"
+    else:
+        field_checks["doc_disability_certificate"] = "not_applicable"
+
+    # 7. Dynamic Fields
+    for df in required_dyn_fields:
+        val = others_dict.get(df.name)
+        key = f"dynamic:{df.name}"
+        if _is_empty(val):
+            issues.append(f"missing_required_field:{df.name}")
+            field_checks[key] = "missing"
+        elif _is_placeholder(val):
+            issues.append(f"placeholder_value:{df.name}")
+            field_checks[key] = "placeholder"
+        else:
+            field_checks[key] = "filled"
+
+    for df in (optional_dyn_fields or []):
+        val = others_dict.get(df.name)
+        key = f"dynamic:{df.name}"
+        if _is_empty(val):
+            field_checks[key] = "missing"
+        elif _is_placeholder(val):
+            issues.append(f"placeholder_value:{df.name}")
+            field_checks[key] = "placeholder"
+        else:
+            field_checks[key] = "filled"
+
+    return issues, field_checks
+
+
+def summarize_screening_field_completeness(
+    field_checks_list: list[dict[str, str]],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate per-field fill/missing/invalid counts and fill rates across records."""
+    stats: dict[str, dict[str, int]] = {}
+    for fc in field_checks_list:
+        for fname, state in fc.items():
+            if state == "not_applicable":
+                continue
+            entry = stats.setdefault(fname, {"missing_count": 0, "applicable_count": 0})
+            entry["applicable_count"] += 1
+            if state != "filled":
+                entry["missing_count"] += 1
+    out: dict[str, dict[str, Any]] = {}
+    for fname, entry in sorted(stats.items(), key=lambda kv: (-kv[1]["missing_count"], kv[0])):
+        app = entry["applicable_count"]
+        miss = entry["missing_count"]
+        out[fname] = {
+            "missing_count": miss,
+            "applicable_count": app,
+            "fill_rate_pct": round(((app - miss) / app) * 100.0, 1) if app > 0 else 100.0,
+        }
+    return out
 
 
 async def _fetch_dsr_activity_assignees(
@@ -454,8 +768,8 @@ async def _query_and_evaluate_module(
     if module == "screening":
         u = aliased(User)
         u_asg = aliased(User)
-        dyn_fields = await _load_required_dynamic_fields(db, "screening")
-        dyn_checked = [df.name for df in dyn_fields]
+        req_dyn_fields, opt_dyn_fields = await _load_dynamic_fields(db, "screening")
+        dyn_checked = [df.name for df in req_dyn_fields]
         conds: list[Any] = [CandidateScreening.is_deleted == False]
         if record_id is not None:
             conds.append(CandidateScreening.id == record_id)
@@ -476,12 +790,14 @@ async def _query_and_evaluate_module(
                 CandidateScreening,
                 Candidate.name,
                 Candidate.email,
+                Candidate.disability_details,
                 u.full_name,
                 u.email,
                 u.role,
                 CandidateAssignment.user_id,
                 u_asg.full_name,
                 u_asg.email,
+                CandidateCounseling.status,
             )
             .join(Candidate, Candidate.id == CandidateScreening.candidate_id)
             .outerjoin(u, u.id == CandidateScreening.screened_by_id)
@@ -493,6 +809,13 @@ async def _query_and_evaluate_module(
                 ),
             )
             .outerjoin(u_asg, u_asg.id == CandidateAssignment.user_id)
+            .outerjoin(
+                CandidateCounseling,
+                and_(
+                    CandidateCounseling.candidate_id == CandidateScreening.candidate_id,
+                    CandidateCounseling.is_deleted == False,
+                ),
+            )
             .where(and_(*conds))
         )
         total = (
@@ -505,45 +828,62 @@ async def _query_and_evaluate_module(
         ).scalar() or 0
         rows = (await db.execute(base.order_by(CandidateScreening.id.desc()).limit(max_rows))).all()
 
-        for scr, cname, cemail, uname, uemail, urole, asg_uid, asg_name, asg_email in rows:
-            issues: list[str] = []
-            if scr.screened_by_id is None:
-                issues.append("missing_screened_by")
-            _check_field_value(issues, "status", scr.status)
+        cand_ids = list({r[0].candidate_id for r in rows})
+        doc_types_by_cand: dict[int, set[str]] = {}
+        if cand_ids:
+            doc_rows = (
+                await db.execute(
+                    select(CandidateDocument.candidate_id, CandidateDocument.document_type).where(
+                        and_(
+                            CandidateDocument.candidate_id.in_(cand_ids),
+                            CandidateDocument.is_deleted == False,
+                            CandidateDocument.is_active == True,
+                        )
+                    )
+                )
+            ).all()
+            for d_cid, d_type in doc_rows:
+                if d_type:
+                    doc_types_by_cand.setdefault(d_cid, set()).add(str(d_type).strip().lower())
 
+        for (
+            scr,
+            cname,
+            cemail,
+            c_dis_details,
+            uname,
+            uemail,
+            urole,
+            asg_uid,
+            asg_name,
+            asg_email,
+            coun_st,
+        ) in rows:
+            up_docs = doc_types_by_cand.get(scr.candidate_id, set())
+            issues, field_checks = evaluate_screening_record(
+                scr,
+                c_dis_details,
+                up_docs,
+                req_dyn_fields,
+                opt_dyn_fields,
+            )
             others_dict = scr.others if isinstance(scr.others, dict) else {}
             reason = others_dict.get("reason")
             comments = others_dict.get("comments")
-            st_norm = (scr.status or "").strip().lower()
-
-            if st_norm == "rejected":
-                _check_field_value(issues, "reason", reason)
-                if not _is_empty(reason) and str(reason).strip().lower() in VALID_SCREENING_IN_PROGRESS_REASONS:
-                    issues.append("mismatched_reason_for_rejected_status")
-                _check_field_value(issues, "comments", comments)
-            elif st_norm in ("in progress", "in_progress"):
-                _check_field_value(issues, "reason", reason)
-                if not _is_empty(reason) and str(reason).strip().lower() in VALID_SCREENING_REJECTED_REASONS:
-                    issues.append("mismatched_reason_for_in_progress_status")
-                _check_field_value(issues, "comments", comments)
-            else:
-                _check_field_value(issues, "consent_status", scr.consent_status)
-                if _is_empty(scr.skills):
-                    issues.append("missing_skills")
-                if _is_empty(scr.family_details):
-                    issues.append("missing_family_details")
-                if _is_empty(scr.documents_upload):
-                    issues.append("missing_documents_upload")
-                if _is_empty(scr.previous_training):
-                    issues.append("missing_previous_training")
-                if "comments" in others_dict and _is_placeholder(comments):
-                    issues.append("placeholder_value:comments")
-                if (
-                    (scr.consent_status or "").strip().lower() in ("agreed", "accepted", "given", "yes")
-                    and scr.consent_at is None
-                ):
-                    issues.append("consent_missing_timestamp")
-                _check_dynamic_fields(issues, scr.others, dyn_fields)
+            docs_dict = scr.documents_upload if isinstance(scr.documents_upload, dict) else {}
+            missing_fields = [k for k, v in field_checks.items() if v not in ("filled", "not_applicable")]
+            doc_status = {
+                "resume": bool(docs_dict.get("resume")) or ("resume" in up_docs),
+                "disability_certificate": (
+                    bool(docs_dict.get("disability_certificate")) or ("disability_certificate" in up_docs)
+                ),
+                "degree_qualification": (
+                    bool(docs_dict.get("degree_qualification"))
+                    or ("degree_certificate" in up_docs)
+                    or ("degree_qualification" in up_docs)
+                ),
+            }
+            coun_label = coun_st or "Not Counselled"
 
             ident = _staff_identity(scr.screened_by_id, uname, uemail, urole)
             full_rec = {
@@ -558,10 +898,16 @@ async def _query_and_evaluate_module(
                 "assigned_to_name": asg_name,
                 "assigned_to_email": asg_email,
                 "status": scr.status,
+                "counseling_status": coun_label,
                 "reason": reason,
                 "comments": comments,
+                "source_of_info": others_dict.get("source_of_info"),
+                "family_annual_income": others_dict.get("family_annual_income"),
+                "ready_to_relocate_bangalore": others_dict.get("ready_to_relocate_bangalore"),
                 "consent_status": scr.consent_status,
                 "consent_at": _iso(scr.consent_at),
+                "doc_status": doc_status,
+                "missing_fields": missing_fields,
                 "skills": scr.skills,
                 "previous_training": scr.previous_training,
                 "documents_upload": scr.documents_upload,
@@ -581,17 +927,23 @@ async def _query_and_evaluate_module(
                 "created_at": _iso(scr.created_at),
                 "updated_at": _iso(scr.updated_at),
                 "issues": issues,
+                "field_checks": field_checks,
                 "field_snapshot": {
                     "candidate_id": scr.candidate_id,
                     "candidate_name": cname,
                     "status": scr.status,
+                    "counseling_status": coun_label,
                     "reason": reason,
                     "comments": comments,
+                    "source_of_info": others_dict.get("source_of_info"),
+                    "family_annual_income": others_dict.get("family_annual_income"),
                     "assigned_to_name": asg_name,
                     "consent_status": scr.consent_status,
+                    "doc_status": doc_status,
+                    "missing_fields": missing_fields,
                     "has_skills": not _is_empty(scr.skills),
                     "has_family_details": not _is_empty(scr.family_details),
-                    "has_documents_upload": not _is_empty(scr.documents_upload),
+                    "has_documents_upload": not _is_empty(scr.documents_upload) or bool(up_docs),
                     "has_previous_training": not _is_empty(scr.previous_training),
                 },
                 "full_record": full_rec,
@@ -2797,6 +3149,15 @@ class AuditModuleDataTool(BaseTool):
                         "unattributed_records": unattributed,
                         "status_distribution": status_dist,
                         "issue_counts": dict(sorted(issue_counts.items(), key=lambda kv: kv[1], reverse=True)),
+                        **(
+                            {
+                                "missing_by_field": summarize_screening_field_completeness(
+                                    [it["field_checks"] for it in evaluated if "field_checks" in it]
+                                )
+                            }
+                            if module == "screening"
+                            else {}
+                        ),
                     },
                     "by_staff": by_staff,
                     "pagination": {
