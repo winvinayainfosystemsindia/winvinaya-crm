@@ -28,6 +28,8 @@ from app.ai.mcp.tools.mis_tools import (
 )
 from app.ai.mcp.tools.operational_tools import GetUserPerformanceTool
 from app.mcp_server.adapter import list_mcp_tools
+from app.mcp_server.config import mcp_settings
+from app.mcp_server.main import mcp_health
 from app.mcp_server.prompts import get_mcp_prompt, list_mcp_prompts
 from app.mcp_server.resources import GLOSSARY_DATA
 from app.models.activity_log import ActionType, ActivityLog
@@ -857,4 +859,43 @@ async def test_aggregate_module_field_full_dataset_over_50_rejected(seeded_env):
     )
     assert denied.success is False
     assert denied.error == "RBAC_DENIED"
+
+    # 7. Existing cached tool get_screening_funnel also returns full 65-record reason breakdowns
+    funnel = await GetScreeningFunnelTool().execute({}, db, admin)
+    assert funnel.success is True
+    f_data, _ = cap_rows_and_count(funnel.data, max_rows=50)
+    rej_sum = f_data["rejected_reason_summary"]
+    assert rej_sum["total_rejected"] == 65
+    assert rej_sum["blank_reason_count"] == 5
+    assert rej_sum["blank_reason_with_comments"] == 3
+    assert rej_sum["blank_reason_no_comments"] == 2
+    assert rej_sum["by_reason"] == {
+        "No Response": 20,
+        "Not Interested": 15,
+        "Working": 10,
+        "Studying": 8,
+        "Domain Specific": 5,
+        "(Blank / Missing)": 5,
+        "Follow-up Required": 2,
+    }
+    assert f_data["screening_by_reason"]["Rejected"] == rej_sum["by_reason"]
+    assert sum(row["total_rejected"] for row in f_data["rejected_reason_by_staff"]) == 65
+    assert sum(row["blank_reason_count"] for row in f_data["rejected_reason_by_staff"]) == 5
+    assert "in_progress_reason_by_staff" in f_data
+
+
+@pytest.mark.asyncio
+async def test_mcp_version_and_health_tool_inventory():
+    import json
+
+    assert mcp_settings.SERVER_VERSION == "1.2.0"
+    resp = await mcp_health()
+    body = json.loads(resp.body.decode("utf-8"))
+    assert body["version"] == "1.2.0"
+    assert body["tool_count"] == 27
+    assert "aggregate_module_field" in body["tools"]
+    assert "audit_module_data" in body["tools"]
+    assert "list_module_records" in body["tools"]
+    assert "list_staff_users" in body["tools"]
+    assert "get_activity_audit_logs" in body["tools"]
 

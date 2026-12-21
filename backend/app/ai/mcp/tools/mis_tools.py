@@ -544,8 +544,10 @@ class GetScreeningFunnelTool(BaseTool):
         name="get_screening_funnel",
         description=(
             "Get candidate screening and counseling funnel metrics: total registered, not yet screened, "
-            "screening status breakdown, consent breakdown, counseling status breakdown, and "
-            "per-staff breakdowns (`screening_by_staff` and `counseling_by_staff`)."
+            "screening status breakdown, consent breakdown, counseling status breakdown, per-staff breakdowns "
+            "(`screening_by_staff` and `counseling_by_staff`), and full-dataset Reason / Classification breakdowns "
+            "(`screening_by_reason`, `rejected_reason_summary`, `rejected_reason_by_staff`, and "
+            "`in_progress_reason_by_staff`) across all records without hitting the 50-row cap."
         ),
         category="candidate",
         is_read_only=True,
@@ -690,6 +692,132 @@ class GetScreeningFunnelTool(BaseTool):
                 entry["by_status"][st_label] = entry["by_status"].get(st_label, 0) + cnt
             counseling_by_staff = sorted(coun_staff_map.values(), key=lambda x: x["total"], reverse=True)
 
+            # Full-dataset Reason / Classification breakdown (from others JSON, never capped at 50 rows)
+            def _clean_text(val: Any) -> str | None:
+                if val is None:
+                    return None
+                s = str(val).strip()
+                return s if s else None
+
+            reason_user = aliased(User)
+            reason_rows = (
+                await db.execute(
+                    select(
+                        CandidateScreening.screened_by_id,
+                        reason_user.full_name,
+                        reason_user.email,
+                        CandidateScreening.status,
+                        CandidateScreening.others,
+                    )
+                    .outerjoin(reason_user, reason_user.id == CandidateScreening.screened_by_id)
+                    .where(and_(*scr_cond))
+                )
+            ).all()
+
+            raw_by_reason: dict[str, dict[str, int]] = {}
+            status_has_reason: dict[str, bool] = {}
+
+            rej_reason_counts: dict[str, int] = {}
+            rej_total = 0
+            rej_blank = 0
+            rej_blank_with_comments = 0
+            rej_blank_no_comments = 0
+            rej_staff_map: dict[Any, dict[str, Any]] = {}
+
+            ip_staff_map: dict[Any, dict[str, Any]] = {}
+
+            for uid, uname, uemail, st, others in reason_rows:
+                st_label = st or "In Progress"
+                st_low = st_label.strip().lower()
+                others_dict = others if isinstance(others, dict) else {}
+                reason_val = _clean_text(others_dict.get("reason"))
+                comment_val = _clean_text(others_dict.get("comments"))
+                r_label = reason_val if reason_val is not None else "(Blank / Missing)"
+                if reason_val is not None:
+                    status_has_reason[st_label] = True
+
+                r_bucket = raw_by_reason.setdefault(st_label, {})
+                r_bucket[r_label] = r_bucket.get(r_label, 0) + 1
+
+                staff_name = uname or ("Unattributed (NULL)" if uid is None else f"User #{uid}")
+                s_key = (uid, staff_name, uemail)
+
+                if st_low == "rejected":
+                    rej_total += 1
+                    rej_reason_counts[r_label] = rej_reason_counts.get(r_label, 0) + 1
+                    s_entry = rej_staff_map.setdefault(
+                        s_key,
+                        {
+                            "staff_id": uid,
+                            "staff_name": staff_name,
+                            "staff_email": uemail,
+                            "total_rejected": 0,
+                            "blank_reason_count": 0,
+                            "blank_reason_with_comments": 0,
+                            "blank_reason_no_comments": 0,
+                            "by_reason": {},
+                        },
+                    )
+                    s_entry["total_rejected"] += 1
+                    s_entry["by_reason"][r_label] = s_entry["by_reason"].get(r_label, 0) + 1
+                    if reason_val is None:
+                        rej_blank += 1
+                        s_entry["blank_reason_count"] += 1
+                        if comment_val is not None:
+                            rej_blank_with_comments += 1
+                            s_entry["blank_reason_with_comments"] += 1
+                        else:
+                            rej_blank_no_comments += 1
+                            s_entry["blank_reason_no_comments"] += 1
+                elif st_low in ("in progress", "in_progress"):
+                    ip_entry = ip_staff_map.setdefault(
+                        s_key,
+                        {
+                            "staff_id": uid,
+                            "staff_name": staff_name,
+                            "staff_email": uemail,
+                            "total_in_progress": 0,
+                            "blank_reason_count": 0,
+                            "by_reason": {},
+                        },
+                    )
+                    ip_entry["total_in_progress"] += 1
+                    ip_entry["by_reason"][r_label] = ip_entry["by_reason"].get(r_label, 0) + 1
+                    if reason_val is None:
+                        ip_entry["blank_reason_count"] += 1
+
+            screening_by_reason: dict[str, dict[str, int]] = {}
+            for st_label, counts in raw_by_reason.items():
+                st_low = st_label.strip().lower()
+                if status_has_reason.get(st_label) or st_low in ("rejected", "in progress", "in_progress"):
+                    screening_by_reason[st_label] = dict(
+                        sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+                    )
+
+            rejected_reason_summary = {
+                "total_rejected": rej_total,
+                "blank_reason_count": rej_blank,
+                "blank_reason_with_comments": rej_blank_with_comments,
+                "blank_reason_no_comments": rej_blank_no_comments,
+                "by_reason": dict(sorted(rej_reason_counts.items(), key=lambda kv: kv[1], reverse=True)),
+            }
+
+            rejected_reason_by_staff = []
+            for s_entry in rej_staff_map.values():
+                s_entry["by_reason"] = dict(
+                    sorted(s_entry["by_reason"].items(), key=lambda kv: kv[1], reverse=True)
+                )
+                rejected_reason_by_staff.append(s_entry)
+            rejected_reason_by_staff.sort(key=lambda x: x["total_rejected"], reverse=True)
+
+            in_progress_reason_by_staff = []
+            for ip_entry in ip_staff_map.values():
+                ip_entry["by_reason"] = dict(
+                    sorted(ip_entry["by_reason"].items(), key=lambda kv: kv[1], reverse=True)
+                )
+                in_progress_reason_by_staff.append(ip_entry)
+            in_progress_reason_by_staff.sort(key=lambda x: x["total_in_progress"], reverse=True)
+
             return ToolResult(
                 success=True,
                 message=(
@@ -706,6 +834,10 @@ class GetScreeningFunnelTool(BaseTool):
                     "counseling_by_status": counseling_counts,
                     "screening_by_staff": screening_by_staff,
                     "counseling_by_staff": counseling_by_staff,
+                    "screening_by_reason": screening_by_reason,
+                    "rejected_reason_summary": rejected_reason_summary,
+                    "rejected_reason_by_staff": rejected_reason_by_staff,
+                    "in_progress_reason_by_staff": in_progress_reason_by_staff,
                 },
             )
         except Exception as e:

@@ -103,7 +103,7 @@ async def _dispatch_jsonrpc_message(
                 "result": {
                     "protocolVersion": negotiated_version,
                     "capabilities": {
-                        "tools": {"listChanged": False},
+                        "tools": {"listChanged": True},
                         "resources": {"subscribe": False, "listChanged": False},
                         "prompts": {"listChanged": False},
                     },
@@ -115,7 +115,14 @@ async def _dispatch_jsonrpc_message(
                         "WinVinaya Foundation MIS Read-Only Connector. "
                         "Use tools to query candidate registrations, screening, counseling, "
                         "training batches, attendance, mock interviews, placement pipelines, "
-                        "CRM companies/leads/deals, and DSR compliance."
+                        "CRM companies/leads/deals, and DSR compliance. "
+                        "For cross-module data quality auditing and full-dataset breakdowns, use: "
+                        "`list_staff_users`, `audit_module_data`, `list_module_records`, "
+                        "`aggregate_module_field` (scans up to 25,000 rows without the 50-row cap), "
+                        "and `get_activity_audit_logs`. "
+                        "`get_screening_funnel` also returns `screening_by_reason`, "
+                        "`rejected_reason_summary`, `rejected_reason_by_staff`, and "
+                        "`in_progress_reason_by_staff`."
                     ),
                 },
             }, session_id
@@ -311,6 +318,7 @@ async def mcp_delete_endpoint(
 
 @mcp_protocol_router.get("/mcp/health")
 async def mcp_health() -> JSONResponse:
+    tools = list_mcp_tools()
     return JSONResponse(
         content={
             "status": "healthy",
@@ -318,6 +326,8 @@ async def mcp_health() -> JSONResponse:
             "version": mcp_settings.SERVER_VERSION,
             "read_only": True,
             "allowed_roles": mcp_settings.MCP_ALLOWED_ROLES,
+            "tool_count": len(tools),
+            "tools": [t["name"] for t in tools],
         }
     )
 
