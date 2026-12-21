@@ -58,7 +58,35 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 50
-MAX_AUDIT_SCAN = 10000
+MAX_AUDIT_SCAN = 25000
+
+VALID_SCREENING_REJECTED_REASONS = {
+    "no response",
+    "not interested",
+    "domain specific",
+    "studying",
+    "working",
+}
+
+VALID_SCREENING_IN_PROGRESS_REASONS = {
+    "follow-up required",
+    "assessment sent",
+    "assessment completed",
+}
+
+DEFAULT_TEXT_FIELD_BY_MODULE: dict[str, str] = {
+    "screening": "others.comments",
+    "counseling": "feedback",
+    "mock_interviews": "feedback",
+    "placement_interviews": "feedback",
+    "placement_mappings": "notes",
+    "training_allocations": "dropout_remark",
+    "crm_leads": "lost_reason",
+    "crm_deals": "lost_reason",
+}
+
+EMPTY_SENTINELS = {"__empty__", "__missing__", "__null__"}
+NON_EMPTY_SENTINELS = {"__non_empty__", "__present__"}
 
 AUDITABLE_MODULES = [
     "screening",
@@ -166,6 +194,81 @@ def _parse_staff_terms(staff_name: Any) -> list[str]:
     if not staff_name:
         return []
     return [t.strip() for t in str(staff_name).split(",") if t.strip()]
+
+
+def _parse_csv_lower(val: Any) -> list[str]:
+    if not val:
+        return []
+    return [t.strip().lower() for t in str(val).split(",") if t.strip()]
+
+
+def _apply_status_filter(conds: list[Any], col: Any, status_values: list[str], *, coalesce_empty: bool = False) -> None:
+    if not status_values:
+        return
+    expr = func.lower(func.coalesce(col, "")) if coalesce_empty else func.lower(col)
+    if len(status_values) == 1:
+        conds.append(expr == status_values[0])
+    else:
+        conds.append(expr.in_(status_values))
+
+
+def _extract_dot_path(record: dict[str, Any], path: str) -> Any:
+    if not isinstance(record, dict) or not path:
+        return None
+    cur: Any = record
+    for part in path.strip().split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur.get(part)
+        else:
+            return None
+    return cur
+
+
+def _normalize_group_value(val: Any) -> tuple[str, bool]:
+    if _is_empty(val):
+        return "(Blank / Missing)", True
+    if isinstance(val, bool):
+        return ("Yes" if val else "No"), False
+    if isinstance(val, list):
+        parts = [str(x).strip() for x in val if not _is_empty(x)]
+        if not parts:
+            return "(Blank / Missing)", True
+        return ", ".join(parts), False
+    return str(val).strip(), False
+
+
+def _matches_field_filter(record: dict[str, Any], path: str | None, expected: str | None) -> bool:
+    if not path:
+        return True
+    val = _extract_dot_path(record, path)
+    if expected is None:
+        return not _is_empty(val)
+    exp_raw = str(expected).strip()
+    exp_low = exp_raw.lower()
+    if exp_low in EMPTY_SENTINELS:
+        return _is_empty(val)
+    if exp_low in NON_EMPTY_SENTINELS:
+        return not _is_empty(val)
+    label, is_missing = _normalize_group_value(val)
+    if is_missing:
+        return False
+    label_low = label.lower()
+    if exp_raw.startswith("~"):
+        needle = exp_raw[1:].strip().lower()
+        return needle in label_low
+    targets = [t.strip().lower() for t in exp_raw.split(",") if t.strip()]
+    return label_low in targets
+
+
+def _discover_json_keys(records: list[dict[str, Any]]) -> dict[str, list[str]]:
+    key_sets: dict[str, set[str]] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        for k, v in rec.items():
+            if isinstance(v, dict) and v:
+                key_sets.setdefault(k, set()).update(str(subk) for subk in v.keys())
+    return {k: sorted(vs) for k, vs in sorted(key_sets.items())}
 
 
 def _staff_filter_clause(
@@ -342,12 +445,13 @@ async def _query_and_evaluate_module(
     """
     items: list[dict[str, Any]] = []
     dyn_checked: list[str] = []
-    st_low = status_filter.strip().lower() if status_filter else None
+    status_values = _parse_csv_lower(status_filter)
     search_pat = f"%{search.strip()}%" if search else None
     now_naive_utc = datetime.now(timezone.utc).replace(tzinfo=None)
 
     if module == "screening":
         u = aliased(User)
+        u_asg = aliased(User)
         dyn_fields = await _load_required_dynamic_fields(db, "screening")
         dyn_checked = [df.name for df in dyn_fields]
         conds: list[Any] = [CandidateScreening.is_deleted == False]
@@ -357,8 +461,7 @@ async def _query_and_evaluate_module(
             conds.append(CandidateScreening.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(CandidateScreening.screened_by_id == staff_id)
-        if st_low:
-            conds.append(func.lower(func.coalesce(CandidateScreening.status, "")) == st_low)
+        _apply_status_filter(conds, CandidateScreening.status, status_values, coalesce_empty=True)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), Candidate.email.ilike(search_pat)))
         _apply_date_bounds(conds, CandidateScreening.created_at, start_dt, end_dt)
@@ -367,9 +470,27 @@ async def _query_and_evaluate_module(
             conds.append(sf)
 
         base = (
-            select(CandidateScreening, Candidate.name, Candidate.email, u.full_name, u.email, u.role)
+            select(
+                CandidateScreening,
+                Candidate.name,
+                Candidate.email,
+                u.full_name,
+                u.email,
+                u.role,
+                CandidateAssignment.user_id,
+                u_asg.full_name,
+                u_asg.email,
+            )
             .join(Candidate, Candidate.id == CandidateScreening.candidate_id)
             .outerjoin(u, u.id == CandidateScreening.screened_by_id)
+            .outerjoin(
+                CandidateAssignment,
+                and_(
+                    CandidateAssignment.candidate_id == CandidateScreening.candidate_id,
+                    CandidateAssignment.is_deleted == False,
+                ),
+            )
+            .outerjoin(u_asg, u_asg.id == CandidateAssignment.user_id)
             .where(and_(*conds))
         )
         total = (
@@ -382,26 +503,45 @@ async def _query_and_evaluate_module(
         ).scalar() or 0
         rows = (await db.execute(base.order_by(CandidateScreening.id.desc()).limit(max_rows))).all()
 
-        for scr, cname, cemail, uname, uemail, urole in rows:
+        for scr, cname, cemail, uname, uemail, urole, asg_uid, asg_name, asg_email in rows:
             issues: list[str] = []
             if scr.screened_by_id is None:
                 issues.append("missing_screened_by")
             _check_field_value(issues, "status", scr.status)
-            _check_field_value(issues, "consent_status", scr.consent_status)
-            if _is_empty(scr.skills):
-                issues.append("missing_skills")
-            if _is_empty(scr.family_details):
-                issues.append("missing_family_details")
-            if _is_empty(scr.documents_upload):
-                issues.append("missing_documents_upload")
-            if _is_empty(scr.previous_training):
-                issues.append("missing_previous_training")
+
             others_dict = scr.others if isinstance(scr.others, dict) else {}
-            if "comments" in others_dict and _is_placeholder(others_dict.get("comments")):
-                issues.append("placeholder_value:comments")
-            if (scr.consent_status or "").strip().lower() in ("agreed", "accepted", "given", "yes") and scr.consent_at is None:
-                issues.append("consent_missing_timestamp")
-            _check_dynamic_fields(issues, scr.others, dyn_fields)
+            reason = others_dict.get("reason")
+            comments = others_dict.get("comments")
+            st_norm = (scr.status or "").strip().lower()
+
+            if st_norm == "rejected":
+                _check_field_value(issues, "reason", reason)
+                if not _is_empty(reason) and str(reason).strip().lower() in VALID_SCREENING_IN_PROGRESS_REASONS:
+                    issues.append("mismatched_reason_for_rejected_status")
+                _check_field_value(issues, "comments", comments)
+            elif st_norm in ("in progress", "in_progress"):
+                _check_field_value(issues, "reason", reason)
+                if not _is_empty(reason) and str(reason).strip().lower() in VALID_SCREENING_REJECTED_REASONS:
+                    issues.append("mismatched_reason_for_in_progress_status")
+                _check_field_value(issues, "comments", comments)
+            else:
+                _check_field_value(issues, "consent_status", scr.consent_status)
+                if _is_empty(scr.skills):
+                    issues.append("missing_skills")
+                if _is_empty(scr.family_details):
+                    issues.append("missing_family_details")
+                if _is_empty(scr.documents_upload):
+                    issues.append("missing_documents_upload")
+                if _is_empty(scr.previous_training):
+                    issues.append("missing_previous_training")
+                if "comments" in others_dict and _is_placeholder(comments):
+                    issues.append("placeholder_value:comments")
+                if (
+                    (scr.consent_status or "").strip().lower() in ("agreed", "accepted", "given", "yes")
+                    and scr.consent_at is None
+                ):
+                    issues.append("consent_missing_timestamp")
+                _check_dynamic_fields(issues, scr.others, dyn_fields)
 
             ident = _staff_identity(scr.screened_by_id, uname, uemail, urole)
             full_rec = {
@@ -412,7 +552,12 @@ async def _query_and_evaluate_module(
                 "screened_by_id": scr.screened_by_id,
                 "screened_by_name": ident["staff_name"] if scr.screened_by_id else None,
                 "screened_by_email": uemail,
+                "assigned_to_id": asg_uid,
+                "assigned_to_name": asg_name,
+                "assigned_to_email": asg_email,
                 "status": scr.status,
+                "reason": reason,
+                "comments": comments,
                 "consent_status": scr.consent_status,
                 "consent_at": _iso(scr.consent_at),
                 "skills": scr.skills,
@@ -427,6 +572,9 @@ async def _query_and_evaluate_module(
                 "record_id": scr.id,
                 "entity_ref": f"Candidate #{scr.candidate_id} ({cname})",
                 **ident,
+                "assigned_to_id": asg_uid,
+                "assigned_to_name": asg_name,
+                "assigned_to_email": asg_email,
                 "status": scr.status or "In Progress",
                 "created_at": _iso(scr.created_at),
                 "updated_at": _iso(scr.updated_at),
@@ -435,6 +583,9 @@ async def _query_and_evaluate_module(
                     "candidate_id": scr.candidate_id,
                     "candidate_name": cname,
                     "status": scr.status,
+                    "reason": reason,
+                    "comments": comments,
+                    "assigned_to_name": asg_name,
                     "consent_status": scr.consent_status,
                     "has_skills": not _is_empty(scr.skills),
                     "has_family_details": not _is_empty(scr.family_details),
@@ -455,8 +606,7 @@ async def _query_and_evaluate_module(
             conds.append(CandidateCounseling.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(CandidateCounseling.counselor_id == staff_id)
-        if st_low:
-            conds.append(func.lower(func.coalesce(CandidateCounseling.status, "")) == st_low)
+        _apply_status_filter(conds, CandidateCounseling.status, status_values, coalesce_empty=True)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), Candidate.email.ilike(search_pat)))
         _apply_date_bounds(conds, CandidateCounseling.created_at, start_dt, end_dt)
@@ -641,8 +791,7 @@ async def _query_and_evaluate_module(
             conds.append(CandidateDocument.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(CandidateDocument.uploaded_by_id == staff_id)
-        if st_low:
-            conds.append(func.lower(CandidateDocument.document_type) == st_low)
+        _apply_status_filter(conds, CandidateDocument.document_type, status_values)
         if search_pat:
             conds.append(or_(CandidateDocument.document_name.ilike(search_pat), Candidate.name.ilike(search_pat)))
         _apply_date_bounds(conds, CandidateDocument.created_at, start_dt, end_dt)
@@ -725,8 +874,7 @@ async def _query_and_evaluate_module(
             conds.append(TrainingBatch.id == record_id)
         if staff_id is not None:
             conds.append(TrainingBatch.owner_id == staff_id)
-        if st_low:
-            conds.append(func.lower(TrainingBatch.status) == st_low)
+        _apply_status_filter(conds, TrainingBatch.status, status_values)
         if search_pat:
             conds.append(TrainingBatch.batch_name.ilike(search_pat))
         _apply_date_bounds(conds, TrainingBatch.created_at, start_dt, end_dt)
@@ -807,8 +955,7 @@ async def _query_and_evaluate_module(
             conds.append(TrainingCandidateAllocation.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(TrainingBatch.owner_id == staff_id)
-        if st_low:
-            conds.append(func.lower(TrainingCandidateAllocation.status) == st_low)
+        _apply_status_filter(conds, TrainingCandidateAllocation.status, status_values)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), TrainingBatch.batch_name.ilike(search_pat)))
         _apply_date_bounds(conds, TrainingCandidateAllocation.created_at, start_dt, end_dt)
@@ -891,8 +1038,7 @@ async def _query_and_evaluate_module(
             conds.append(TrainingAttendance.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(or_(TrainingBatchPlan.trainer_user_id == staff_id, TrainingBatch.owner_id == staff_id))
-        if st_low:
-            conds.append(func.lower(TrainingAttendance.status) == st_low)
+        _apply_status_filter(conds, TrainingAttendance.status, status_values)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), TrainingBatch.batch_name.ilike(search_pat)))
         _apply_date_bounds(conds, TrainingAttendance.date, start_dt, end_dt)
@@ -1082,8 +1228,7 @@ async def _query_and_evaluate_module(
             conds.append(TrainingMockInterview.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(TrainingMockInterview.interviewer_id == staff_id)
-        if st_low:
-            conds.append(func.lower(TrainingMockInterview.status) == st_low)
+        _apply_status_filter(conds, TrainingMockInterview.status, status_values)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), TrainingBatch.batch_name.ilike(search_pat)))
         _apply_date_bounds(conds, TrainingMockInterview.interview_date, start_dt, end_dt)
@@ -1177,8 +1322,7 @@ async def _query_and_evaluate_module(
             conds.append(TrainingCandidateAnalysis.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(TrainingBatch.owner_id == staff_id)
-        if st_low:
-            conds.append(func.lower(TrainingCandidateAnalysis.status) == st_low)
+        _apply_status_filter(conds, TrainingCandidateAnalysis.status, status_values)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), TrainingBatch.batch_name.ilike(search_pat)))
         _apply_date_bounds(conds, TrainingCandidateAnalysis.analysis_date, start_dt, end_dt)
@@ -1269,8 +1413,7 @@ async def _query_and_evaluate_module(
             conds.append(JobRole.id == record_id)
         if staff_id is not None:
             conds.append(JobRole.created_by_id == staff_id)
-        if st_low:
-            conds.append(func.lower(JobRole.status) == st_low)
+        _apply_status_filter(conds, JobRole.status, status_values)
         if search_pat:
             conds.append(or_(JobRole.title.ilike(search_pat), Company.name.ilike(search_pat)))
         _apply_date_bounds(conds, JobRole.created_at, start_dt, end_dt)
@@ -1359,8 +1502,7 @@ async def _query_and_evaluate_module(
             conds.append(PlacementMapping.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(PlacementMapping.mapped_by_id == staff_id)
-        if st_low:
-            conds.append(func.lower(PlacementMapping.status) == st_low)
+        _apply_status_filter(conds, PlacementMapping.status, status_values)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), JobRole.title.ilike(search_pat), Company.name.ilike(search_pat)))
         _apply_date_bounds(conds, PlacementMapping.mapped_at, start_dt, end_dt)
@@ -1452,8 +1594,7 @@ async def _query_and_evaluate_module(
             conds.append(PlacementInterview.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(or_(PlacementInterview.interviewer_id == staff_id, PlacementInterview.scheduled_by_id == staff_id))
-        if st_low:
-            conds.append(func.lower(PlacementInterview.result) == st_low)
+        _apply_status_filter(conds, PlacementInterview.result, status_values)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), JobRole.title.ilike(search_pat)))
         _apply_date_bounds(conds, PlacementInterview.created_at, start_dt, end_dt)
@@ -1560,8 +1701,7 @@ async def _query_and_evaluate_module(
             conds.append(PlacementOffer.candidate_id == candidate_id)
         if staff_id is not None:
             conds.append(PlacementOffer.offered_by_id == staff_id)
-        if st_low:
-            conds.append(func.lower(PlacementOffer.candidate_response) == st_low)
+        _apply_status_filter(conds, PlacementOffer.candidate_response, status_values)
         if search_pat:
             conds.append(or_(Candidate.name.ilike(search_pat), JobRole.title.ilike(search_pat)))
         _apply_date_bounds(conds, PlacementOffer.created_at, start_dt, end_dt)
@@ -1657,8 +1797,7 @@ async def _query_and_evaluate_module(
             conds.append(DSREntry.id == record_id)
         if staff_id is not None:
             conds.append(DSREntry.user_id == staff_id)
-        if st_low:
-            conds.append(func.lower(DSREntry.status) == st_low)
+        _apply_status_filter(conds, DSREntry.status, status_values)
         _apply_date_bounds(conds, DSREntry.report_date, start_dt, end_dt)
         sf = _staff_filter_clause(staff_terms, user_alias=u)
         if sf is not None:
@@ -1762,8 +1901,7 @@ async def _query_and_evaluate_module(
             conds.append(DSRActivity.id == record_id)
         if staff_id is not None:
             conds.append(or_(DSRActivity.assigned_to == staff_id, DSRProject.owner_id == staff_id))
-        if st_low:
-            conds.append(func.lower(DSRActivity.status) == st_low)
+        _apply_status_filter(conds, DSRActivity.status, status_values)
         if search_pat:
             conds.append(or_(DSRActivity.name.ilike(search_pat), DSRProject.name.ilike(search_pat)))
         _apply_date_bounds(conds, DSRActivity.created_at, start_dt, end_dt)
@@ -1863,8 +2001,7 @@ async def _query_and_evaluate_module(
             conds.append(Lead.id == record_id)
         if staff_id is not None:
             conds.append(Lead.assigned_to == staff_id)
-        if st_low:
-            conds.append(func.lower(Lead.lead_status) == st_low)
+        _apply_status_filter(conds, Lead.lead_status, status_values)
         if search_pat:
             conds.append(or_(Lead.title.ilike(search_pat), Company.name.ilike(search_pat)))
         _apply_date_bounds(conds, Lead.created_at, start_dt, end_dt)
@@ -1946,8 +2083,7 @@ async def _query_and_evaluate_module(
             conds.append(Deal.id == record_id)
         if staff_id is not None:
             conds.append(Deal.assigned_to == staff_id)
-        if st_low:
-            conds.append(func.lower(Deal.deal_stage) == st_low)
+        _apply_status_filter(conds, Deal.deal_stage, status_values)
         if search_pat:
             conds.append(or_(Deal.title.ilike(search_pat), Company.name.ilike(search_pat)))
         _apply_date_bounds(conds, Deal.created_at, start_dt, end_dt)
@@ -2032,8 +2168,7 @@ async def _query_and_evaluate_module(
             conds.append(CRMTask.id == record_id)
         if staff_id is not None:
             conds.append(CRMTask.assigned_to == staff_id)
-        if st_low:
-            conds.append(func.lower(CRMTask.status) == st_low)
+        _apply_status_filter(conds, CRMTask.status, status_values)
         if search_pat:
             conds.append(CRMTask.title.ilike(search_pat))
         _apply_date_bounds(conds, CRMTask.due_date, start_dt, end_dt)
@@ -2113,8 +2248,7 @@ async def _query_and_evaluate_module(
             conds.append(Ticket.id == record_id)
         if staff_id is not None:
             conds.append(Ticket.user_id == staff_id)
-        if st_low:
-            conds.append(func.lower(Ticket.status) == st_low)
+        _apply_status_filter(conds, Ticket.status, status_values)
         if search_pat:
             conds.append(or_(Ticket.ticket_number.ilike(search_pat), Ticket.title.ilike(search_pat)))
         _apply_date_bounds(conds, Ticket.created_at, start_dt, end_dt)
@@ -2496,10 +2630,21 @@ class ListModuleRecordsTool(BaseTool):
             "staff_id": ToolParameterSchema(type="integer", description="Optional exact user ID filter"),
             "record_id": ToolParameterSchema(type="integer", description="Optional exact record ID filter"),
             "candidate_id": ToolParameterSchema(type="integer", description="Optional candidate ID filter (for candidate-linked modules)"),
-            "status": ToolParameterSchema(type="string", description="Optional status filter"),
+            "status": ToolParameterSchema(
+                type="string",
+                description="Optional status filter (supports comma-separated values like 'Rejected,In Progress')",
+            ),
             "start_date": ToolParameterSchema(type="string", description="Optional start date (YYYY-MM-DD)"),
             "end_date": ToolParameterSchema(type="string", description="Optional end date (YYYY-MM-DD)"),
             "search": ToolParameterSchema(type="string", description="Optional text search (candidate, batch, job title, company, etc.)"),
+            "field_filter_path": ToolParameterSchema(
+                type="string",
+                description="Optional dot-path field filter (e.g. 'others.reason', 'others.comments', 'lost_reason')",
+            ),
+            "field_filter_value": ToolParameterSchema(
+                type="string",
+                description="Value to match for field_filter_path (comma-separated exact matches, prefix '~' for substring, or '__EMPTY__' / '__NON_EMPTY__')",
+            ),
             "limit": ToolParameterSchema(type="integer", description="Max records (default 25, max 50)", default=25),
             "offset": ToolParameterSchema(type="integer", description="Pagination offset (default 0)", default=0),
         },
@@ -2524,7 +2669,9 @@ class ListModuleRecordsTool(BaseTool):
 
             limit = _cap_limit(params.get("limit"), 25)
             offset = _cap_offset(params.get("offset"))
-            fetch_window = min(MAX_AUDIT_SCAN, offset + limit)
+            field_filter_path = (params.get("field_filter_path") or "").strip() or None
+            field_filter_value = params.get("field_filter_value")
+            fetch_window = MAX_AUDIT_SCAN if field_filter_path else min(MAX_AUDIT_SCAN, offset + limit)
 
             evaluated, total_matching, _, _ = await _query_and_evaluate_module(
                 db,
@@ -2539,6 +2686,13 @@ class ListModuleRecordsTool(BaseTool):
                 candidate_id=int(params["candidate_id"]) if params.get("candidate_id") is not None else None,
                 max_rows=fetch_window,
             )
+
+            if field_filter_path:
+                evaluated = [
+                    it for it in evaluated
+                    if _matches_field_filter(it["full_record"], field_filter_path, field_filter_value)
+                ]
+                total_matching = len(evaluated)
 
             page = evaluated[offset: offset + limit]
             records = [
@@ -2812,9 +2966,278 @@ class GetActivityAuditLogsTool(BaseTool):
             return ToolResult(success=False, message=str(e), error=str(e))
 
 
+# ── Tool 5: Full-Dataset Field & Reason Aggregation ──────────────────────────
+
+class AggregateModuleFieldTool(BaseTool):
+    definition = ToolDefinition(
+        name="aggregate_module_field",
+        description=(
+            "Compute exact full-dataset counts and staff cross-tabulations for ANY field or nested JSON key "
+            "across ALL 20 MIS modules (up to 25,000 records in a single call, never capped at 50 rows). "
+            "Ideal for analyzing all 998+ Rejected screening records by `group_by='others.reason'` "
+            "(Reason / Classification), spotting blank reasons, comparing reasons vs comments via "
+            "`completeness_matrix`, discovering available JSON keys, and sampling specific groups."
+        ),
+        category="hr",
+        is_read_only=True,
+        allowed_roles=["admin", "manager"],
+        parameters={
+            "module": ToolParameterSchema(
+                type="string",
+                description="Module to aggregate",
+                enum=AUDITABLE_MODULES,
+            ),
+            "group_by": ToolParameterSchema(
+                type="string",
+                description="Dot-path to group by (e.g. 'others.reason', 'others.sub_status', 'status', 'lost_reason', 'dropout_remark', 'lead_source')",
+            ),
+            "cross_tab_by": ToolParameterSchema(
+                type="string",
+                description="Secondary grouping: 'staff' (default, responsible staff like screened_by), 'assigned_to', 'status', 'none', or any dot-path field",
+                default="staff",
+            ),
+            "staff_name": ToolParameterSchema(
+                type="string",
+                description="Optional staff name/email filter (supports comma-separated values)",
+            ),
+            "staff_id": ToolParameterSchema(type="integer", description="Optional exact user ID filter"),
+            "status": ToolParameterSchema(
+                type="string",
+                description="Optional status filter (supports comma-separated values, e.g. 'Rejected')",
+            ),
+            "start_date": ToolParameterSchema(type="string", description="Optional start date (YYYY-MM-DD)"),
+            "end_date": ToolParameterSchema(type="string", description="Optional end date (YYYY-MM-DD)"),
+            "search": ToolParameterSchema(type="string", description="Optional text search"),
+            "field_filter_path": ToolParameterSchema(
+                type="string",
+                description="Optional dot-path pre-filter before aggregating",
+            ),
+            "field_filter_value": ToolParameterSchema(
+                type="string",
+                description="Value for field_filter_path (comma-separated, '~substr', '__EMPTY__', or '__NON_EMPTY__')",
+            ),
+            "text_field": ToolParameterSchema(
+                type="string",
+                description="Optional companion text field for completeness_matrix & samples (defaults automatically, e.g. 'others.comments' for screening)",
+            ),
+            "sample_filter_value": ToolParameterSchema(
+                type="string",
+                description="Optional filter applied ONLY to `sample_records` (e.g. '__EMPTY__' or 'No Response') without altering full-dataset aggregates",
+            ),
+            "limit": ToolParameterSchema(type="integer", description="Max sample_records (default 25, max 50)", default=25),
+            "offset": ToolParameterSchema(type="integer", description="Pagination offset for sample_records (default 0)", default=0),
+        },
+        required_parameters=["module", "group_by"],
+    )
+
+    async def execute(self, params: dict[str, Any], db: "AsyncSession", user: "User") -> ToolResult:
+        if not _is_privileged(user):
+            return ToolResult(
+                success=False,
+                message="Access denied. Field aggregation is restricted to Admin and Manager roles.",
+                error="RBAC_DENIED",
+            )
+        try:
+            module = str(params.get("module", "")).strip().lower()
+            if module not in AUDITABLE_MODULES:
+                return ToolResult(
+                    success=False,
+                    message=f"Unsupported module '{module}'. Valid modules: {', '.join(AUDITABLE_MODULES)}",
+                    error="INVALID_MODULE",
+                )
+
+            group_by = str(params.get("group_by") or "").strip()
+            if not group_by:
+                return ToolResult(
+                    success=False,
+                    message="Parameter 'group_by' is required (e.g. 'others.reason' or 'status').",
+                    error="MISSING_GROUP_BY",
+                )
+
+            cross_tab_by = str(params.get("cross_tab_by") or "staff").strip()
+            text_field = (params.get("text_field") or "").strip() or DEFAULT_TEXT_FIELD_BY_MODULE.get(module)
+            field_filter_path = (params.get("field_filter_path") or "").strip() or None
+            field_filter_value = params.get("field_filter_value")
+            sample_filter_value = params.get("sample_filter_value")
+            limit = _cap_limit(params.get("limit"), 25)
+            offset = _cap_offset(params.get("offset"))
+            start_dt = _parse_date(params.get("start_date"))
+            end_dt = _parse_date(params.get("end_date"))
+
+            evaluated, total_matching, scan_capped, _ = await _query_and_evaluate_module(
+                db,
+                module=module,
+                staff_terms=_parse_staff_terms(params.get("staff_name")),
+                staff_id=int(params["staff_id"]) if params.get("staff_id") is not None else None,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                status_filter=params.get("status"),
+                search=params.get("search"),
+                max_rows=MAX_AUDIT_SCAN,
+            )
+
+            if field_filter_path:
+                evaluated = [
+                    it for it in evaluated
+                    if _matches_field_filter(it["full_record"], field_filter_path, field_filter_value)
+                ]
+                total_matching = len(evaluated)
+                scan_capped = False
+
+            value_counts: dict[str, int] = {}
+            cross_map: dict[Any, dict[str, Any]] = {}
+            missing_count = 0
+            completeness = {
+                "both_present": 0,
+                "group_present_text_missing": 0,
+                "group_missing_text_present": 0,
+                "both_missing": 0,
+            }
+            sample_candidates: list[dict[str, Any]] = []
+
+            for it in evaluated:
+                rec = it["full_record"]
+                raw_val = _extract_dot_path(rec, group_by)
+                g_label, g_missing = _normalize_group_value(raw_val)
+                if g_missing:
+                    missing_count += 1
+                value_counts[g_label] = value_counts.get(g_label, 0) + 1
+
+                text_val = _extract_dot_path(rec, text_field) if text_field else None
+                t_missing = _is_empty(text_val)
+                if not g_missing and not t_missing:
+                    completeness["both_present"] += 1
+                elif not g_missing and t_missing:
+                    completeness["group_present_text_missing"] += 1
+                elif g_missing and not t_missing:
+                    completeness["group_missing_text_present"] += 1
+                else:
+                    completeness["both_missing"] += 1
+
+                ct_low = cross_tab_by.lower()
+                if ct_low != "none":
+                    if ct_low == "staff":
+                        ct_label = it["staff_name"]
+                        ct_sid = it["staff_id"]
+                        ct_email = it["staff_email"]
+                        ct_key = (ct_sid, ct_label, ct_email)
+                    elif ct_low == "assigned_to":
+                        ct_sid = it.get("assigned_to_id")
+                        ct_label = it.get("assigned_to_name") or (
+                            "Unassigned (NULL)" if ct_sid is None else f"User #{ct_sid}"
+                        )
+                        ct_email = it.get("assigned_to_email")
+                        ct_key = (ct_sid, ct_label, ct_email)
+                    elif ct_low == "status":
+                        ct_label = it["status"] or "(Blank / Missing)"
+                        ct_sid = None
+                        ct_email = None
+                        ct_key = (ct_label,)
+                    else:
+                        ct_val = _extract_dot_path(rec, cross_tab_by)
+                        ct_label, _ = _normalize_group_value(ct_val)
+                        ct_sid = None
+                        ct_email = None
+                        ct_key = (ct_label,)
+
+                    c_entry = cross_map.setdefault(
+                        ct_key,
+                        {
+                            "group_label": ct_label,
+                            "staff_id": ct_sid,
+                            "staff_email": ct_email,
+                            "total": 0,
+                            "missing_or_blank_count": 0,
+                            "value_counts": {},
+                        },
+                    )
+                    c_entry["total"] += 1
+                    if g_missing:
+                        c_entry["missing_or_blank_count"] += 1
+                    c_entry["value_counts"][g_label] = c_entry["value_counts"].get(g_label, 0) + 1
+
+                include_sample = True
+                if sample_filter_value is not None:
+                    include_sample = _matches_field_filter(rec, group_by, sample_filter_value)
+                if include_sample:
+                    sample_candidates.append({
+                        "record_id": it["record_id"],
+                        "entity_ref": it["entity_ref"],
+                        "staff_id": it["staff_id"],
+                        "staff_name": it["staff_name"],
+                        "staff_email": it["staff_email"],
+                        "assigned_to_name": it.get("assigned_to_name"),
+                        "status": it["status"],
+                        "group_value": None if g_missing else g_label,
+                        "text_value": None if t_missing else str(text_val).strip(),
+                        "created_at": it["created_at"],
+                        "updated_at": it["updated_at"],
+                    })
+
+            scanned = len(evaluated)
+            missing_pct = round((missing_count / scanned) * 100.0, 1) if scanned > 0 else 0.0
+            sorted_counts = dict(sorted(value_counts.items(), key=lambda kv: kv[1], reverse=True))
+
+            by_cross_tab = []
+            for c_entry in cross_map.values():
+                c_entry["value_counts"] = dict(
+                    sorted(c_entry["value_counts"].items(), key=lambda kv: kv[1], reverse=True)
+                )
+                by_cross_tab.append(c_entry)
+            by_cross_tab.sort(key=lambda x: x["total"], reverse=True)
+
+            sample_page = sample_candidates[offset: offset + limit]
+            json_keys = _discover_json_keys([it["full_record"] for it in evaluated])
+
+            return ToolResult(
+                success=True,
+                message=(
+                    f"Aggregated {scanned} of {total_matching} '{module}' record(s) by '{group_by}': "
+                    f"{len(sorted_counts)} distinct value(s), {missing_count} blank/missing ({missing_pct}%)."
+                ),
+                data={
+                    "module": module,
+                    "group_by": group_by,
+                    "cross_tab_by": cross_tab_by,
+                    "text_field": text_field,
+                    "attribution_field": MODULE_ATTRIBUTION_META[module],
+                    "filters_applied": {
+                        "staff_name": params.get("staff_name"),
+                        "staff_id": params.get("staff_id"),
+                        "status": params.get("status"),
+                        "start_date": _iso(start_dt),
+                        "end_date": _iso(end_dt),
+                        "field_filter_path": field_filter_path,
+                        "field_filter_value": field_filter_value,
+                        "sample_filter_value": sample_filter_value,
+                    },
+                    "total_matching_records": total_matching,
+                    "scanned_records": scanned,
+                    "scan_capped": scan_capped,
+                    "missing_or_blank_count": missing_count,
+                    "missing_or_blank_pct": missing_pct,
+                    "value_counts": sorted_counts,
+                    "completeness_matrix": completeness,
+                    "available_json_keys": json_keys,
+                    "by_cross_tab": by_cross_tab,
+                    "pagination": {
+                        "total_matching_samples": len(sample_candidates),
+                        "offset": offset,
+                        "limit": limit,
+                        "has_more": (offset + len(sample_page)) < len(sample_candidates),
+                    },
+                    "sample_records": sample_page,
+                },
+            )
+        except Exception as e:
+            logger.exception("Error in aggregate_module_field")
+            return ToolResult(success=False, message=str(e), error=str(e))
+
+
 # ── Registration ─────────────────────────────────────────────────────────────
 
 registry.register(ListStaffUsersTool())
 registry.register(AuditModuleDataTool())
 registry.register(ListModuleRecordsTool())
 registry.register(GetActivityAuditLogsTool())
+registry.register(AggregateModuleFieldTool())

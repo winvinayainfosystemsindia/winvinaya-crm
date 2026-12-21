@@ -116,9 +116,10 @@ def get_mcp_prompt(name: str, arguments: dict[str, Any] | None = None) -> dict[s
             f"2. Call `audit_module_data` with `module='{mod}'`"
             + (f" and `staff_name='{args.get('staff_names')}'`" if args.get("staff_names") else "")
             + " to get full-dataset per-staff error counts and flagged record IDs.\n"
-            "3. Drill into specific flagged records using `list_module_records` (or `get_candidate_profile` for candidate-linked modules) to verify actual field values.\n"
-            "4. Call `get_activity_audit_logs` when you need edit history (who changed what and before/after diffs).\n"
-            "5. Produce a clear report naming each staff member, their total records, clean rate, exact issue counts, and sample record IDs with specific errors. Never guess or assign errors to someone without direct attribution."
+            + "3. For exact distributions across hundreds/thousands of records (for example all Screening `Rejected` records grouped by `others.reason` and cross-tabbed by `staff` or `assigned_to`), call `aggregate_module_field` — it scans up to 25,000 rows without hitting the 50-row cap and returns `value_counts`, `completeness_matrix`, `by_cross_tab`, and `available_json_keys`.\n"
+            "4. Drill into specific flagged records using `list_module_records` (supports `field_filter_path`/`field_filter_value`, e.g. `others.reason='__EMPTY__'`) or `get_candidate_profile` to verify actual field values.\n"
+            "5. Call `get_activity_audit_logs` when you need edit history (who changed what and before/after diffs).\n"
+            "6. Produce a clear report naming each staff member, their total records, clean rate, exact issue counts, and sample record IDs with specific errors. Never guess or assign errors to someone without direct attribution."
         )
         return {
             "description": f"Data Quality & Attribution Audit for {mod}",

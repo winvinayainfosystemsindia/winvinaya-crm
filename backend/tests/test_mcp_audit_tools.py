@@ -15,11 +15,13 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.ai.mcp.tools.audit_tools import (
+    AggregateModuleFieldTool,
     AuditModuleDataTool,
     GetActivityAuditLogsTool,
     ListModuleRecordsTool,
     ListStaffUsersTool,
 )
+from app.mcp_server.guard import cap_rows_and_count
 from app.ai.mcp.tools.mis_tools import (
     GetCandidateProfileTool,
     GetScreeningFunnelTool,
@@ -485,7 +487,13 @@ def test_mcp_catalog_prompts_and_glossary(monkeypatch):
 
     tools = list_mcp_tools(admin)
     names = {t["name"] for t in tools}
-    for expected in ("list_staff_users", "audit_module_data", "list_module_records", "get_activity_audit_logs"):
+    for expected in (
+        "list_staff_users",
+        "audit_module_data",
+        "list_module_records",
+        "get_activity_audit_logs",
+        "aggregate_module_field",
+    ):
         assert expected in names
         tdef = next(t for t in tools if t["name"] == expected)
         assert tdef["annotations"]["readOnlyHint"] is True
@@ -499,7 +507,9 @@ def test_mcp_catalog_prompts_and_glossary(monkeypatch):
     assert "module_data_audit" in prompt_names
     prompt = get_mcp_prompt("module_data_audit", {"module": "screening", "staff_names": "Rathna, Mari"})
     assert "audit_module_data" in prompt["messages"][0]["content"]["text"]
+    assert "aggregate_module_field" in prompt["messages"][0]["content"]["text"]
     assert "screening" in GLOSSARY_DATA["auditable_modules"]
+    assert "Rejected" in GLOSSARY_DATA["screening_statuses_and_reasons"]["valid_reasons_by_status"]
 
 
 @pytest.mark.asyncio
@@ -669,3 +679,182 @@ async def test_screening_funnel_and_user_performance_enrichment(seeded_env):
     assert row["screenings"] == 1
     assert row["placement_mappings"] == 1
     assert row["leads_assigned"] == 1
+
+
+@pytest.mark.asyncio
+async def test_aggregate_module_field_full_dataset_over_50_rejected(seeded_env):
+    """Verify full-dataset aggregation across >50 Rejected screening records without 50-row truncation."""
+    db = seeded_env["db"]
+    admin = seeded_env["admin"]
+    rathna = seeded_env["rathna"]
+    mari = seeded_env["mari"]
+    gayathri = seeded_env["gayathri"]
+    yogasri = seeded_env["yogasri"]
+
+    now = datetime.now(timezone.utc)
+    screeners = [rathna, mari, gayathri, yogasri]
+
+    # Build 65 Rejected screening records:
+    # - 20 "No Response" (with comment)
+    # - 15 "Not Interested" (with comment)
+    # - 10 "Working" (with comment)
+    # - 8 "Studying" (with comment)
+    # - 5 "Domain Specific" (with comment)
+    # - 2 "Follow-up Required" (mismatched In Progress reason on Rejected!)
+    # - 3 blank reason WITH comment (backfillable)
+    # - 2 blank reason WITHOUT comment (both missing)
+    plan = (
+        [("No Response", "Called twice, no answer")] * 20
+        + [("Not Interested", "Found another option")] * 15
+        + [("Working", "Already employed")] * 10
+        + [("Studying", "Still in final year")] * 8
+        + [("Domain Specific", "Wants core engineering")] * 5
+        + [("Follow-up Required", "Will call back tomorrow")] * 2
+        + [(None, "Candidate busy, asked not to proceed")] * 3
+        + [("", "")] * 2
+    )
+    assert len(plan) == 65
+
+    for idx, (reason, comment) in enumerate(plan):
+        cand = Candidate(
+            name=f"Rejected Cand {idx}",
+            gender="Male" if idx % 2 == 0 else "Female",
+            email=f"rej{idx}@example.com",
+            phone=f"800000{idx:04d}",
+            pincode="560001",
+            city="Bengaluru",
+            district="Bengaluru Urban",
+            state="Karnataka",
+        )
+        db.add(cand)
+        await db.flush()
+
+        screener = screeners[idx % len(screeners)]
+        assignee = rathna if idx % 2 == 0 else mari
+        db.add(
+            CandidateAssignment(
+                candidate_id=cand.id,
+                user_id=assignee.id,
+                assigned_by_id=admin.id,
+                assigned_at=now,
+            )
+        )
+        others: dict[str, object] = {"comments": comment}
+        if reason is not None:
+            others["reason"] = reason
+        db.add(
+            CandidateScreening(
+                candidate_id=cand.id,
+                screened_by_id=screener.id,
+                status="Rejected",
+                consent_status=None,
+                skills=None,
+                others=others,
+            )
+        )
+    await db.commit()
+
+    # 1. Full-dataset aggregation across all 65 Rejected records
+    agg = await AggregateModuleFieldTool().execute(
+        {
+            "module": "screening",
+            "status": "Rejected",
+            "group_by": "others.reason",
+            "sample_filter_value": "__EMPTY__",
+            "limit": 50,
+        },
+        db,
+        admin,
+    )
+    assert agg.success is True
+    data, _ = cap_rows_and_count(agg.data, max_rows=50)
+    assert data["total_matching_records"] == 65
+    assert data["scanned_records"] == 65
+    assert data["scan_capped"] is False
+    assert data["missing_or_blank_count"] == 5
+    assert data["value_counts"] == {
+        "No Response": 20,
+        "Not Interested": 15,
+        "Working": 10,
+        "Studying": 8,
+        "Domain Specific": 5,
+        "(Blank / Missing)": 5,
+        "Follow-up Required": 2,
+    }
+    assert data["completeness_matrix"] == {
+        "both_present": 60,
+        "group_present_text_missing": 0,
+        "group_missing_text_present": 3,
+        "both_missing": 2,
+    }
+    assert "reason" in data["available_json_keys"]["others"]
+    assert "comments" in data["available_json_keys"]["others"]
+    assert sum(row["total"] for row in data["by_cross_tab"]) == 65
+    assert len(data["sample_records"]) == 5
+    assert all(r["group_value"] is None for r in data["sample_records"])
+    assert all(r["assigned_to_name"] in ("Rathna Devi", "Mari Muthu") for r in data["sample_records"])
+
+    # 2. Cross-tab by sourcing owner (assigned_to)
+    agg_asg = await AggregateModuleFieldTool().execute(
+        {
+            "module": "screening",
+            "status": "Rejected",
+            "group_by": "others.reason",
+            "cross_tab_by": "assigned_to",
+        },
+        db,
+        admin,
+    )
+    assert agg_asg.success is True
+    asg_labels = {r["group_label"]: r["total"] for r in agg_asg.data["by_cross_tab"]}
+    assert asg_labels == {"Rathna Devi": 33, "Mari Muthu": 32}
+
+    # 3. Status-aware audit_module_data on Rejected screening records
+    audit = await AuditModuleDataTool().execute(
+        {"module": "screening", "status": "Rejected"},
+        db,
+        admin,
+    )
+    assert audit.success is True
+    iss_counts = audit.data["overall_summary"]["issue_counts"]
+    assert iss_counts.get("missing_reason") == 5
+    assert iss_counts.get("missing_comments") == 2
+    assert iss_counts.get("mismatched_reason_for_rejected_status") == 2
+    # Must NOT falsely flag consent/skills on Rejected records
+    assert "missing_consent_status" not in iss_counts
+    assert "missing_skills" not in iss_counts
+    assert "missing_family_details" not in iss_counts
+
+    # 4. list_module_records with dot-path field_filter_path/field_filter_value
+    blank_recs = await ListModuleRecordsTool().execute(
+        {
+            "module": "screening",
+            "status": "Rejected",
+            "field_filter_path": "others.reason",
+            "field_filter_value": "__EMPTY__",
+        },
+        db,
+        admin,
+    )
+    assert blank_recs.success is True
+    assert blank_recs.data["total_count"] == 5
+    assert all(r["assigned_to_name"] is not None for r in blank_recs.data["records"])
+
+    # 5. Works on non-screening modules (crm_leads)
+    lead_agg = await AggregateModuleFieldTool().execute(
+        {"module": "crm_leads", "group_by": "lead_source"},
+        db,
+        admin,
+    )
+    assert lead_agg.success is True
+    assert lead_agg.data["value_counts"] == {"website": 1}
+
+    # 6. RBAC enforced on aggregate_module_field
+    denied = await AggregateModuleFieldTool().execute(
+        {"module": "screening", "group_by": "others.reason"},
+        db,
+        mari,
+    )
+    assert denied.success is False
+    assert denied.error == "RBAC_DENIED"
+

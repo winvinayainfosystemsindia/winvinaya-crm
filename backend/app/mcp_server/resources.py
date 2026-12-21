@@ -71,6 +71,26 @@ GLOSSARY_DATA: dict[str, Any] = {
         "crm_tasks": "crm_tasks.assigned_to -> users.id (also created_by)",
         "tickets": "tickets.user_id -> users.id",
     },
+    "screening_statuses_and_reasons": {
+        "statuses": ["Completed", "In Progress", "Rejected"],
+        "reason_field": "others.reason (UI label: Reason / Classification)",
+        "comments_field": "others.comments (UI label: Detailed Screening Comments)",
+        "valid_reasons_by_status": {
+            "Rejected": [
+                "No Response",
+                "Not Interested",
+                "Domain Specific",
+                "Studying",
+                "Working",
+            ],
+            "In Progress": [
+                "Follow-up Required",
+                "Assessment Sent",
+                "Assessment Completed",
+            ],
+        },
+        "notes": "Consent Management is only applicable when screening status is 'Completed'. For 'Rejected' and 'In Progress', check `others.reason` and `others.comments` using `aggregate_module_field`.",
+    },
 }
 
 
