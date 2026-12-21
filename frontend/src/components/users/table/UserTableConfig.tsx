@@ -47,6 +47,7 @@ export const useUserTableConfig = ({
 		{ id: 'mobile', label: 'WhatsApp', sortable: false },
 		{ id: 'username', label: 'Username', sortable: false, hidden: isMedium },
 		{ id: 'role', label: 'Role', sortable: false, hidden: isMobile },
+		{ id: 'emp_type', label: 'Emp Type', sortable: false, hidden: isMobile },
 		{ id: 'is_active', label: 'Status', sortable: false, hidden: isMobile },
 		{ id: 'created_at', label: 'Created Date', sortable: false, hidden: isMedium },
 		{ id: 'actions', label: 'Actions', sortable: false, align: 'right' },

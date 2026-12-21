@@ -58,6 +58,7 @@ async def update_current_user(
         "full_name": current_user.full_name,
         "is_active": current_user.is_active,
         "role": current_user.role.value,
+        "emp_type": current_user.emp_type,
     }
     
     user_service = UserService(db)
@@ -70,6 +71,7 @@ async def update_current_user(
         "full_name": updated_user.full_name,
         "is_active": updated_user.is_active,
         "role": updated_user.role.value,
+        "emp_type": updated_user.emp_type,
     }
     await log_update(
         db=db,
@@ -171,28 +173,32 @@ async def get_users(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(20, ge=1, le=2000, description="Maximum number of records to return"),
     role: Optional[UserRole] = Query(None, description="Filter by user role"),
-    search: Optional[str] = Query(None, description="Search users by name, email, username, or phone"),
+    emp_type: Optional[str] = Query(None, description="Filter by employee type"),
+    search: Optional[str] = Query(None, description="Search users by name, email, username, phone, or employee type"),
     current_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.MANAGER, UserRole.SOURCING, UserRole.TRAINER, UserRole.PLACEMENT, UserRole.COUNSELOR])),
     db: AsyncSession = Depends(get_db)
 ):
     """
     Get list of users with pagination and search
     """
-    logger.info(f"Fetching users list (skip={skip}, limit={limit}, role={role}, search={search}) by {current_user.role.value} {current_user.email}")
+    logger.info(f"Fetching users list (skip={skip}, limit={limit}, role={role}, emp_type={emp_type}, search={search}) by {current_user.role.value} {current_user.email}")
     
     user_service = UserService(db)
-    users = await user_service.get_users(skip=skip, limit=limit, role=role.value if role else None, search=search)
+    users = await user_service.get_users(skip=skip, limit=limit, role=role.value if role else None, emp_type=emp_type, search=search)
     
     # Construct filter for total count
     filters = []
     if role:
         filters.append(User.role == role)
+    if emp_type:
+        filters.append(User.emp_type == emp_type)
     if search:
         search_filter = (
             User.full_name.ilike(f"%{search}%") |
             User.email.ilike(f"%{search}%") |
             User.username.ilike(f"%{search}%") |
-            User.mobile.ilike(f"%{search}%")
+            User.mobile.ilike(f"%{search}%") |
+            User.emp_type.ilike(f"%{search}%")
         )
         filters.append(search_filter)
     
@@ -287,6 +293,7 @@ async def update_user(
         "is_active": existing_user.is_active,
         "is_verified": existing_user.is_verified,
         "role": existing_user.role.value,
+        "emp_type": existing_user.emp_type,
     }
     
     updated_user = await user_service.update_user(user_id, user_in)
@@ -299,6 +306,7 @@ async def update_user(
         "is_active": updated_user.is_active,
         "is_verified": updated_user.is_verified,
         "role": updated_user.role.value,
+        "emp_type": updated_user.emp_type,
     }
     await log_update(
         db=db,

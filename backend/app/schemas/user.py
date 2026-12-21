@@ -17,6 +17,14 @@ class UserBase(BaseModel):
     is_verified: bool = False
     role: UserRole = UserRole.PLACEMENT
     mobile: Optional[str] = Field(None, max_length=20)
+    emp_type: Optional[str] = Field(None, max_length=50)
+
+    @validator("emp_type", pre=True)
+    def normalize_emp_type(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            v = v.strip()
+            return v or None
+        return v
 
 
 class UserCreate(UserBase):
@@ -45,6 +53,14 @@ class UserUpdate(BaseModel):
     password: Optional[str] = Field(None, min_length=8, max_length=100)
     role: Optional[UserRole] = None
     mobile: Optional[str] = Field(None, max_length=20)
+    emp_type: Optional[str] = Field(None, max_length=50)
+
+    @validator("emp_type", pre=True)
+    def normalize_emp_type(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            v = v.strip()
+            return v or None
+        return v
 
 
 class UserResponse(UserBase):

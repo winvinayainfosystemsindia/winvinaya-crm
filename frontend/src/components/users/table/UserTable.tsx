@@ -13,7 +13,7 @@ import { alpha } from '@mui/material/styles';
 
 import { useAppDispatch, useAppSelector } from '../../../store/hooks';
 import { fetchUsers as fetchUsersThunk, fetchRoles } from '../../../store/slices/userSlice';
-import type { User } from '../../../models/user';
+import { EMP_TYPE_OPTIONS, type User } from '../../../models/user';
 
 // Import modular table components
 import { DataTable, DataTableActions } from '../../common/table';
@@ -46,8 +46,8 @@ const UserTable: React.FC<UserTableProps> = ({ onAddUser, onEditUser, onViewUser
 
 	// Filtering state
 	const [isFilterOpen, setIsFilterOpen] = useState(false);
-	const [activeFilters, setActiveFilters] = useState<Record<string, any>>({ role: '' });
-	const [tempFilters, setTempFilters] = useState<Record<string, any>>({ role: '' });
+	const [activeFilters, setActiveFilters] = useState<Record<string, any>>({ role: '', emp_type: '' });
+	const [tempFilters, setTempFilters] = useState<Record<string, any>>({ role: '', emp_type: '' });
 
 	// Fetch roles on mount
 	useEffect(() => {
@@ -70,9 +70,10 @@ const UserTable: React.FC<UserTableProps> = ({ onAddUser, onEditUser, onViewUser
 			skip: page * rowsPerPage,
 			limit: rowsPerPage,
 			search: searchTerm,
-			role: activeFilters.role || undefined
+			role: activeFilters.role || undefined,
+			emp_type: activeFilters.emp_type || undefined
 		}));
-	}, [dispatch, page, rowsPerPage, searchTerm, activeFilters.role]);
+	}, [dispatch, page, rowsPerPage, searchTerm, activeFilters.role, activeFilters.emp_type]);
 
 	useEffect(() => {
 		const timer = setTimeout(() => {
@@ -98,6 +99,15 @@ const UserTable: React.FC<UserTableProps> = ({ onAddUser, onEditUser, onViewUser
 				value: r,
 				label: r.charAt(0).toUpperCase() + r.slice(1).replace('_', ' ')
 			}))
+		},
+		{
+			key: 'emp_type',
+			label: 'Employee Type',
+			type: 'single-select',
+			options: EMP_TYPE_OPTIONS.map(opt => ({
+				value: opt,
+				label: opt
+			}))
 		}
 	], [roles]);
 
@@ -113,7 +123,7 @@ const UserTable: React.FC<UserTableProps> = ({ onAddUser, onEditUser, onViewUser
 	};
 
 	const handleClearFilters = () => {
-		const cleared = { role: '' };
+		const cleared = { role: '', emp_type: '' };
 		setTempFilters(cleared);
 		setActiveFilters(cleared);
 		setPage(0);
@@ -187,6 +197,20 @@ const UserTable: React.FC<UserTableProps> = ({ onAddUser, onEditUser, onViewUser
 						variant={'outlined'}
 						sx={{ fontWeight: 600, borderRadius: 0, fontSize: '0.75rem' }}
 					/>
+				</TableCell>
+			)}
+			{!isMobile && (
+				<TableCell>
+					{user.emp_type ? (
+						<Chip
+							label={user.emp_type}
+							size="small"
+							variant="outlined"
+							sx={{ fontWeight: 600, borderRadius: '4px', fontSize: '0.75rem' }}
+						/>
+					) : (
+						<Typography variant="body2" color="text.secondary">-</Typography>
+					)}
 				</TableCell>
 			)}
 			{!isMobile && (

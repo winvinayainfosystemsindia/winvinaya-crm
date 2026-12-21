@@ -39,10 +39,11 @@ class UserService:
         skip: int = 0,
         limit: int = 100,
         role: Optional[str] = None,
+        emp_type: Optional[str] = None,
         search: Optional[str] = None
     ) -> List[User]:
         """Get list of users"""
-        return await self.repository.get_multi(skip=skip, limit=limit, role=role, search=search)
+        return await self.repository.get_multi(skip=skip, limit=limit, role=role, emp_type=emp_type, search=search)
     
     async def create_user(self, user_in: UserCreate) -> User:
         """Create a new user"""

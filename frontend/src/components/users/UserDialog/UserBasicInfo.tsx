@@ -1,5 +1,6 @@
 import React from 'react';
-import { Box, Typography, Grid, TextField, useTheme } from '@mui/material';
+import { Box, Typography, Grid, TextField, Autocomplete, useTheme } from '@mui/material';
+import { EMP_TYPE_OPTIONS } from '../../../models/user';
 import type { StepProps } from './types';
 import { getInputSx } from './styles';
 
@@ -45,6 +46,29 @@ const UserBasicInfo: React.FC<StepProps> = ({
 							disabled={loading || mode === 'view'}
 							placeholder="unique_username"
 							sx={inputSx}
+						/>
+					</Grid>
+					<Grid size={{ xs: 12, md: 6 }}>
+						<Typography variant="awsFieldLabel">Employee Type</Typography>
+						<Autocomplete
+							freeSolo
+							options={[...EMP_TYPE_OPTIONS]}
+							value={formData.emp_type || ''}
+							inputValue={formData.emp_type || ''}
+							onChange={(_, val) => handleChange('emp_type', val || '')}
+							onInputChange={(_, val) => handleChange('emp_type', val)}
+							disabled={loading || mode === 'view'}
+							renderInput={(params) => (
+								<TextField
+									{...params}
+									id="user-emp-type"
+									name="emp_type"
+									fullWidth
+									size="small"
+									placeholder="Select or type (optional)"
+									sx={inputSx}
+								/>
+							)}
 						/>
 					</Grid>
 				</Grid>

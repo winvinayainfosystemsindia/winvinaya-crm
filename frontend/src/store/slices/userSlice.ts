@@ -22,10 +22,10 @@ const initialState: UserState = {
 
 export const fetchUsers = createAsyncThunk(
 	'users/fetchAll',
-	async (params: { skip?: number; limit?: number; search?: string; role?: string } | undefined, { rejectWithValue }) => {
+	async (params: { skip?: number; limit?: number; search?: string; role?: string; emp_type?: string } | undefined, { rejectWithValue }) => {
 		try {
-			const { skip = 0, limit = 100, search, role } = params || {};
-			const response = await userService.getAll(skip, limit, role, search);
+			const { skip = 0, limit = 100, search, role, emp_type } = params || {};
+			const response = await userService.getAll(skip, limit, role, search, emp_type);
 			return response;
 		} catch (error: any) {
 			return rejectWithValue(error.message || 'Failed to fetch users');

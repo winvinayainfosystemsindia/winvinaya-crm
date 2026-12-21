@@ -98,6 +98,13 @@ class User(BaseModel):
         index=True,
         comment="Professional/Personal mobile number for WhatsApp link"
     )
+
+    emp_type: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
+        index=True,
+        comment="Employee type (e.g. Full-Time, Part-Time, Contract, Intern, Consultant)",
+    )
     
     # CRM-specific fields
     team: Mapped[str | None] = mapped_column(

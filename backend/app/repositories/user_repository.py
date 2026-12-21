@@ -37,22 +37,27 @@ class UserRepository(BaseRepository[User]):
         limit: int = 100,
         include_deleted: bool = False,
         role: Optional[str] = None,
+        emp_type: Optional[str] = None,
         search: Optional[str] = None
     ) -> list[User]:
-        """Get multiple users with optional role and search filter"""
+        """Get multiple users with optional role, emp_type and search filter"""
         stmt = select(User)
         if not include_deleted:
             stmt = stmt.where(User.is_deleted == False)
         
         if role:
             stmt = stmt.where(User.role == role)
+
+        if emp_type:
+            stmt = stmt.where(User.emp_type == emp_type)
             
         if search:
             search_filter = (
                 User.full_name.ilike(f"%{search}%") |
                 User.email.ilike(f"%{search}%") |
                 User.username.ilike(f"%{search}%") |
-                User.mobile.ilike(f"%{search}%")
+                User.mobile.ilike(f"%{search}%") |
+                User.emp_type.ilike(f"%{search}%")
             )
             stmt = stmt.where(search_filter)
             

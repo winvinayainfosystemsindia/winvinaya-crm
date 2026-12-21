@@ -20,6 +20,7 @@ export const useUserForm = (props: UserDialogProps) => {
 		is_active: true,
 		is_verified: false,
 		mobile: '',
+		emp_type: '',
 		confirmPassword: ''
 	}), []);
 
@@ -46,6 +47,7 @@ export const useUserForm = (props: UserDialogProps) => {
 					is_active: user.is_active,
 					is_verified: user.is_verified,
 					mobile: user.mobile || '',
+					emp_type: user.emp_type || '',
 					password: '',
 					confirmPassword: ''
 				});
@@ -55,7 +57,7 @@ export const useUserForm = (props: UserDialogProps) => {
 		}
 	}, [open, mode, user, initialFormData]);
 
-	const handleChange = useCallback((field: string, value: string | boolean) => {
+	const handleChange = useCallback((field: string, value: string | boolean | null) => {
 		setFormData(prev => ({ ...prev, [field]: value }));
 		setError(null);
 	}, []);
@@ -79,6 +81,7 @@ export const useUserForm = (props: UserDialogProps) => {
 		try {
 			if (mode === 'add') {
 				const { confirmPassword: _confirmPassword, ...createData } = formData;
+				createData.emp_type = createData.emp_type?.trim() ? createData.emp_type.trim() : null;
 				await dispatch(createUser(createData)).unwrap();
 				if (onSuccess) onSuccess('User created successfully');
 			} else if (mode === 'edit' && user) {
@@ -88,7 +91,8 @@ export const useUserForm = (props: UserDialogProps) => {
 					email: formData.email,
 					is_active: formData.is_active,
 					role: formData.role,
-					mobile: formData.mobile
+					mobile: formData.mobile,
+					emp_type: formData.emp_type?.trim() ? formData.emp_type.trim() : null
 				};
 				if (formData.password) {
 					updateData.password = formData.password;

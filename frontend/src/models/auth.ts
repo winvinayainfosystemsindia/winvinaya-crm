@@ -8,6 +8,7 @@ export interface User {
 	is_verified: boolean;
 	is_superuser?: boolean;
 	role: string;
+	emp_type?: string | null;
 	created_at: string;
 	updated_at: string;
 }

@@ -14,7 +14,7 @@ export interface UserFormData extends UserCreate {
 
 export interface StepProps {
 	formData: UserFormData;
-	handleChange: (field: string, value: string | boolean) => void;
+	handleChange: (field: string, value: string | boolean | null) => void;
 	loading: boolean;
 	mode: 'add' | 'edit' | 'view';
 	roles?: string[];
