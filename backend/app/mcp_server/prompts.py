@@ -42,6 +42,22 @@ PROMPTS_CATALOG: list[dict[str, Any]] = [
             }
         ],
     },
+    {
+        "name": "module_data_audit",
+        "description": "Audit data quality and completeness across any MIS module, pinpointing which staff member has missing, placeholder, or inconsistent entries and the exact record IDs.",
+        "arguments": [
+            {
+                "name": "module",
+                "description": "Module name (e.g. screening, counseling, candidates, documents, training_batches, training_allocations, attendance, mock_interviews, placement_mappings, placement_interviews, placement_offers, dsr_entries, crm_leads, crm_deals, crm_tasks, tickets)",
+                "required": True,
+            },
+            {
+                "name": "staff_names",
+                "description": "Optional comma-separated staff names to audit (e.g. 'Rathna, Mari, Gayathri, Yogasri')",
+                "required": False,
+            },
+        ],
+    },
 ]
 
 
@@ -88,6 +104,24 @@ def get_mcp_prompt(name: str, arguments: dict[str, Any] | None = None) -> dict[s
         )
         return {
             "description": f"Training Batch Health Check for {batch}",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+
+    if name == "module_data_audit":
+        mod = args.get("module") or "screening"
+        staff = args.get("staff_names") or "all staff"
+        text = (
+            f"Please perform a thorough, evidence-based data quality audit for module '{mod}' covering {staff}.\n"
+            "1. Call `list_staff_users` if specific staff names were given so you map partial names to exact users.\n"
+            f"2. Call `audit_module_data` with `module='{mod}'`"
+            + (f" and `staff_name='{args.get('staff_names')}'`" if args.get("staff_names") else "")
+            + " to get full-dataset per-staff error counts and flagged record IDs.\n"
+            "3. Drill into specific flagged records using `list_module_records` (or `get_candidate_profile` for candidate-linked modules) to verify actual field values.\n"
+            "4. Call `get_activity_audit_logs` when you need edit history (who changed what and before/after diffs).\n"
+            "5. Produce a clear report naming each staff member, their total records, clean rate, exact issue counts, and sample record IDs with specific errors. Never guess or assign errors to someone without direct attribution."
+        )
+        return {
+            "description": f"Data Quality & Attribution Audit for {mod}",
             "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
         }
 

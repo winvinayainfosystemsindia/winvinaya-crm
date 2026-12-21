@@ -18,12 +18,15 @@ from datetime import date, datetime
 from typing import Any, TYPE_CHECKING
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import aliased
 
 from app.ai.brain.schemas import ToolDefinition, ToolParameterSchema, ToolResult
 from app.ai.mcp.base_tool import BaseTool
 from app.ai.mcp.registry import registry
 from app.models.candidate import Candidate
+from app.models.candidate_assignment import CandidateAssignment
 from app.models.candidate_counseling import CandidateCounseling
+from app.models.candidate_document import CandidateDocument
 from app.models.candidate_screening import CandidateScreening
 from app.models.company import Company
 from app.models.contact import Contact
@@ -268,26 +271,76 @@ class GetCandidateProfileTool(BaseTool):
 
             cand = candidates[0]
 
-            scr = (
+            screener_user = aliased(User)
+            scr_row = (
                 await db.execute(
-                    select(CandidateScreening).where(
+                    select(CandidateScreening, screener_user.full_name, screener_user.email)
+                    .outerjoin(screener_user, screener_user.id == CandidateScreening.screened_by_id)
+                    .where(
                         and_(CandidateScreening.candidate_id == cand.id, CandidateScreening.is_deleted == False)
                     )
                 )
-            ).scalar_one_or_none()
+            ).first()
+            scr, scr_user_name, scr_user_email = scr_row if scr_row else (None, None, None)
 
-            coun = (
+            counselor_user = aliased(User)
+            coun_row = (
                 await db.execute(
-                    select(CandidateCounseling).where(
+                    select(CandidateCounseling, counselor_user.full_name, counselor_user.email)
+                    .outerjoin(counselor_user, counselor_user.id == CandidateCounseling.counselor_id)
+                    .where(
                         and_(CandidateCounseling.candidate_id == cand.id, CandidateCounseling.is_deleted == False)
                     )
                 )
-            ).scalar_one_or_none()
+            ).first()
+            coun, coun_user_name, coun_user_email = coun_row if coun_row else (None, None, None)
 
+            doc_uploader = aliased(User)
+            doc_rows = (
+                await db.execute(
+                    select(CandidateDocument, doc_uploader.full_name, doc_uploader.email)
+                    .outerjoin(doc_uploader, doc_uploader.id == CandidateDocument.uploaded_by_id)
+                    .where(
+                        and_(
+                            CandidateDocument.candidate_id == cand.id,
+                            CandidateDocument.is_deleted == False,
+                            CandidateDocument.is_active == True,
+                        )
+                    )
+                    .order_by(CandidateDocument.id.desc())
+                )
+            ).all()
+
+            assigned_user = aliased(User)
+            assigned_by_user = aliased(User)
+            assign_row = (
+                await db.execute(
+                    select(
+                        CandidateAssignment,
+                        assigned_user.full_name,
+                        assigned_user.email,
+                        assigned_by_user.full_name,
+                    )
+                    .outerjoin(assigned_user, assigned_user.id == CandidateAssignment.user_id)
+                    .outerjoin(assigned_by_user, assigned_by_user.id == CandidateAssignment.assigned_by_id)
+                    .where(
+                        and_(
+                            CandidateAssignment.candidate_id == cand.id,
+                            CandidateAssignment.is_deleted == False,
+                        )
+                    )
+                )
+            ).first()
+            assign_obj, assign_to_name, assign_to_email, assign_by_name = (
+                assign_row if assign_row else (None, None, None, None)
+            )
+
+            batch_owner = aliased(User)
             alloc_rows = (
                 await db.execute(
-                    select(TrainingCandidateAllocation, TrainingBatch)
+                    select(TrainingCandidateAllocation, TrainingBatch, batch_owner.full_name, batch_owner.email)
                     .join(TrainingBatch, TrainingBatch.id == TrainingCandidateAllocation.batch_id)
+                    .outerjoin(batch_owner, batch_owner.id == TrainingBatch.owner_id)
                     .where(
                         and_(
                             TrainingCandidateAllocation.candidate_id == cand.id,
@@ -297,22 +350,27 @@ class GetCandidateProfileTool(BaseTool):
                 )
             ).all()
 
+            mock_interviewer = aliased(User)
             mock_rows = (
                 await db.execute(
-                    select(TrainingMockInterview).where(
+                    select(TrainingMockInterview, mock_interviewer.full_name, mock_interviewer.email)
+                    .outerjoin(mock_interviewer, mock_interviewer.id == TrainingMockInterview.interviewer_id)
+                    .where(
                         and_(
                             TrainingMockInterview.candidate_id == cand.id,
                             TrainingMockInterview.is_deleted == False,
                         )
                     )
                 )
-            ).scalars().all()
+            ).all()
 
+            mapper_user = aliased(User)
             pm_rows = (
                 await db.execute(
-                    select(PlacementMapping, JobRole, Company)
+                    select(PlacementMapping, JobRole, Company, mapper_user.full_name, mapper_user.email)
                     .join(JobRole, JobRole.id == PlacementMapping.job_role_id)
                     .join(Company, Company.id == JobRole.company_id)
+                    .outerjoin(mapper_user, mapper_user.id == PlacementMapping.mapped_by_id)
                     .where(
                         and_(
                             PlacementMapping.candidate_id == cand.id,
@@ -337,50 +395,110 @@ class GetCandidateProfileTool(BaseTool):
                 "disability_details": cand.disability_details,
                 "education_details": cand.education_details,
                 "work_experience": cand.work_experience,
+                "guardian_details": cand.guardian_details,
+                "other": cand.other,
                 "registered_at": str(cand.created_at),
+                "updated_at": str(cand.updated_at),
+                "sourcing_assignment": (
+                    {
+                        "assigned_to_id": assign_obj.user_id,
+                        "assigned_to_name": assign_to_name,
+                        "assigned_to_email": assign_to_email,
+                        "assigned_by_id": assign_obj.assigned_by_id,
+                        "assigned_by_name": assign_by_name,
+                        "assigned_at": str(assign_obj.assigned_at) if assign_obj.assigned_at else None,
+                    }
+                    if assign_obj
+                    else None
+                ),
                 "screening": (
                     {
+                        "id": scr.id,
                         "status": scr.status,
                         "consent_status": scr.consent_status,
+                        "consent_at": str(scr.consent_at) if scr.consent_at else None,
+                        "screened_by_id": scr.screened_by_id,
+                        "screened_by_name": scr_user_name,
+                        "screened_by_email": scr_user_email,
                         "skills": scr.skills,
+                        "previous_training": scr.previous_training,
+                        "documents_upload": scr.documents_upload,
+                        "family_details": scr.family_details,
                         "others": scr.others,
+                        "created_at": str(scr.created_at),
+                        "updated_at": str(scr.updated_at),
                     }
                     if scr
                     else None
                 ),
                 "counseling": (
                     {
+                        "id": coun.id,
                         "status": coun.status,
-                        "counselor_name": coun.counselor_name,
+                        "counselor_id": coun.counselor_id,
+                        "counselor_name": coun.counselor_name or coun_user_name,
+                        "counselor_email": coun_user_email,
                         "counseling_date": str(coun.counseling_date) if coun.counseling_date else None,
+                        "skills": coun.skills,
                         "feedback": coun.feedback,
+                        "questions": coun.questions,
+                        "workexperience": coun.workexperience,
+                        "others": coun.others,
                         "suitable_job_roles": coun.suitable_job_roles,
+                        "sub_status": coun.sub_status,
+                        "created_at": str(coun.created_at),
+                        "updated_at": str(coun.updated_at),
                     }
                     if coun
                     else None
                 ),
+                "documents": [
+                    {
+                        "id": d.id,
+                        "document_type": d.document_type,
+                        "document_name": d.document_name,
+                        "document_source": d.document_source,
+                        "mime_type": d.mime_type,
+                        "file_size": d.file_size,
+                        "uploaded_by_id": d.uploaded_by_id,
+                        "uploaded_by_name": d_uname,
+                        "uploaded_by_email": d_uemail,
+                        "created_at": str(d.created_at),
+                    }
+                    for d, d_uname, d_uemail in doc_rows
+                ],
                 "training_batches": [
                     {
                         "batch_id": b.id,
                         "batch_name": b.batch_name,
                         "batch_status": b.status,
+                        "owner_id": b.owner_id,
+                        "owner_name": b_oname,
+                        "owner_email": b_oemail,
                         "allocation_status": a.status,
                         "is_dropout": a.is_dropout,
                         "dropout_remark": a.dropout_remark,
                     }
-                    for a, b in alloc_rows
+                    for a, b, b_oname, b_oemail in alloc_rows
                 ],
                 "mock_interviews": [
                     {
                         "id": m.id,
                         "batch_id": m.batch_id,
-                        "interviewer_name": m.interviewer_name,
+                        "interviewer_id": m.interviewer_id,
+                        "interviewer_name": m.interviewer_name or m_iname,
+                        "interviewer_email": m_iemail,
+                        "interview_type": m.interview_type,
+                        "interview_category": m.interview_category,
                         "interview_date": str(m.interview_date),
                         "overall_rating": m.overall_rating,
                         "status": m.status,
                         "feedback": m.feedback,
+                        "skills": m.skills,
+                        "others": m.others,
+                        "created_at": str(m.created_at),
                     }
-                    for m in mock_rows
+                    for m, m_iname, m_iemail in mock_rows
                 ],
                 "placement_mappings": [
                     {
@@ -389,11 +507,17 @@ class GetCandidateProfileTool(BaseTool):
                         "job_title": jr.title,
                         "company_name": comp.name,
                         "stage": str(pm.status.value if hasattr(pm.status, "value") else pm.status),
+                        "priority": pm.priority,
                         "match_score": pm.match_score,
                         "is_active": pm.is_active,
+                        "notes": pm.notes,
+                        "mapped_by_id": pm.mapped_by_id,
+                        "mapped_by_name": pm_mname,
+                        "mapped_by_email": pm_memail,
                         "mapped_at": str(pm.mapped_at),
+                        "updated_at": str(pm.updated_at),
                     }
-                    for pm, jr, comp in pm_rows
+                    for pm, jr, comp, pm_mname, pm_memail in pm_rows
                 ],
             }
 
@@ -420,24 +544,49 @@ class GetScreeningFunnelTool(BaseTool):
         name="get_screening_funnel",
         description=(
             "Get candidate screening and counseling funnel metrics: total registered, not yet screened, "
-            "screening status breakdown, consent breakdown, and counseling status breakdown."
+            "screening status breakdown, consent breakdown, counseling status breakdown, and "
+            "per-staff breakdowns (`screening_by_staff` and `counseling_by_staff`)."
         ),
         category="candidate",
         is_read_only=True,
-        parameters={},
+        parameters={
+            "start_date": ToolParameterSchema(
+                type="string",
+                description="Optional start date filter (YYYY-MM-DD) applied to created_at",
+            ),
+            "end_date": ToolParameterSchema(
+                type="string",
+                description="Optional end date filter (YYYY-MM-DD) applied to created_at",
+            ),
+        },
         required_parameters=[],
     )
 
     async def execute(self, params: dict[str, Any], db: "AsyncSession", user: "User") -> ToolResult:
         try:
+            start_dt = _parse_date(params.get("start_date"))
+            end_dt = _parse_date(params.get("end_date"))
+
+            cand_cond = [Candidate.is_deleted == False]
+            scr_cond = [CandidateScreening.is_deleted == False]
+            coun_cond = [CandidateCounseling.is_deleted == False]
+            if start_dt:
+                cand_cond.append(func.date(Candidate.created_at) >= start_dt)
+                scr_cond.append(func.date(CandidateScreening.created_at) >= start_dt)
+                coun_cond.append(func.date(CandidateCounseling.created_at) >= start_dt)
+            if end_dt:
+                cand_cond.append(func.date(Candidate.created_at) <= end_dt)
+                scr_cond.append(func.date(CandidateScreening.created_at) <= end_dt)
+                coun_cond.append(func.date(CandidateCounseling.created_at) <= end_dt)
+
             total_cand = (
-                await db.execute(select(func.count(Candidate.id)).where(Candidate.is_deleted == False))
+                await db.execute(select(func.count(Candidate.id)).where(and_(*cand_cond)))
             ).scalar() or 0
 
             scr_rows = (
                 await db.execute(
                     select(CandidateScreening.status, func.count(CandidateScreening.id))
-                    .where(CandidateScreening.is_deleted == False)
+                    .where(and_(*scr_cond))
                     .group_by(CandidateScreening.status)
                 )
             ).all()
@@ -447,7 +596,7 @@ class GetScreeningFunnelTool(BaseTool):
             consent_rows = (
                 await db.execute(
                     select(CandidateScreening.consent_status, func.count(CandidateScreening.id))
-                    .where(CandidateScreening.is_deleted == False)
+                    .where(and_(*scr_cond))
                     .group_by(CandidateScreening.consent_status)
                 )
             ).all()
@@ -456,11 +605,90 @@ class GetScreeningFunnelTool(BaseTool):
             coun_rows = (
                 await db.execute(
                     select(CandidateCounseling.status, func.count(CandidateCounseling.id))
-                    .where(CandidateCounseling.is_deleted == False)
+                    .where(and_(*coun_cond))
                     .group_by(CandidateCounseling.status)
                 )
             ).all()
             counseling_counts = {(r[0] or "pending"): r[1] for r in coun_rows}
+
+            scr_user = aliased(User)
+            scr_staff_rows = (
+                await db.execute(
+                    select(
+                        CandidateScreening.screened_by_id,
+                        scr_user.full_name,
+                        scr_user.email,
+                        CandidateScreening.status,
+                        func.count(CandidateScreening.id),
+                    )
+                    .outerjoin(scr_user, scr_user.id == CandidateScreening.screened_by_id)
+                    .where(and_(*scr_cond))
+                    .group_by(
+                        CandidateScreening.screened_by_id,
+                        scr_user.full_name,
+                        scr_user.email,
+                        CandidateScreening.status,
+                    )
+                )
+            ).all()
+            scr_staff_map: dict[Any, dict[str, Any]] = {}
+            for uid, uname, uemail, st, cnt in scr_staff_rows:
+                key = uid if uid is not None else "__unattributed__"
+                entry = scr_staff_map.setdefault(
+                    key,
+                    {
+                        "staff_id": uid,
+                        "staff_name": uname or ("Unattributed (NULL)" if uid is None else f"User #{uid}"),
+                        "staff_email": uemail,
+                        "total": 0,
+                        "by_status": {},
+                    },
+                )
+                st_label = st or "In Progress"
+                entry["total"] += cnt
+                entry["by_status"][st_label] = entry["by_status"].get(st_label, 0) + cnt
+            screening_by_staff = sorted(scr_staff_map.values(), key=lambda x: x["total"], reverse=True)
+
+            coun_user = aliased(User)
+            coun_staff_rows = (
+                await db.execute(
+                    select(
+                        CandidateCounseling.counselor_id,
+                        CandidateCounseling.counselor_name,
+                        coun_user.full_name,
+                        coun_user.email,
+                        CandidateCounseling.status,
+                        func.count(CandidateCounseling.id),
+                    )
+                    .outerjoin(coun_user, coun_user.id == CandidateCounseling.counselor_id)
+                    .where(and_(*coun_cond))
+                    .group_by(
+                        CandidateCounseling.counselor_id,
+                        CandidateCounseling.counselor_name,
+                        coun_user.full_name,
+                        coun_user.email,
+                        CandidateCounseling.status,
+                    )
+                )
+            ).all()
+            coun_staff_map: dict[Any, dict[str, Any]] = {}
+            for uid, free_name, uname, uemail, st, cnt in coun_staff_rows:
+                display_name = uname or free_name or ("Unattributed (NULL)" if uid is None else f"User #{uid}")
+                key = (uid, display_name)
+                entry = coun_staff_map.setdefault(
+                    key,
+                    {
+                        "staff_id": uid,
+                        "staff_name": display_name,
+                        "staff_email": uemail,
+                        "total": 0,
+                        "by_status": {},
+                    },
+                )
+                st_label = st or "pending"
+                entry["total"] += cnt
+                entry["by_status"][st_label] = entry["by_status"].get(st_label, 0) + cnt
+            counseling_by_staff = sorted(coun_staff_map.values(), key=lambda x: x["total"], reverse=True)
 
             return ToolResult(
                 success=True,
@@ -476,6 +704,8 @@ class GetScreeningFunnelTool(BaseTool):
                     "screening_by_status": screening_counts,
                     "consent_by_status": consent_counts,
                     "counseling_by_status": counseling_counts,
+                    "screening_by_staff": screening_by_staff,
+                    "counseling_by_staff": counseling_by_staff,
                 },
             )
         except Exception as e:
@@ -503,6 +733,10 @@ class ListTrainingBatchesTool(BaseTool):
                 type="string",
                 description="Optional search term matching batch_name",
             ),
+            "owner": ToolParameterSchema(
+                type="string",
+                description="Optional owner name or email filter (partial match)",
+            ),
             "limit": ToolParameterSchema(
                 type="integer",
                 description="Max batches to return (default 25, max 50)",
@@ -517,9 +751,19 @@ class ListTrainingBatchesTool(BaseTool):
             limit = _cap_limit(params.get("limit"), 25)
             status_filter = params.get("status")
             search = params.get("search")
+            owner_filter = params.get("owner")
 
-            stmt = select(TrainingBatch).where(TrainingBatch.is_deleted == False)
-            count_stmt = select(func.count(TrainingBatch.id)).where(TrainingBatch.is_deleted == False)
+            owner_user = aliased(User)
+            stmt = (
+                select(TrainingBatch, owner_user.full_name, owner_user.email)
+                .outerjoin(owner_user, owner_user.id == TrainingBatch.owner_id)
+                .where(TrainingBatch.is_deleted == False)
+            )
+            count_stmt = (
+                select(func.count(TrainingBatch.id))
+                .outerjoin(owner_user, owner_user.id == TrainingBatch.owner_id)
+                .where(TrainingBatch.is_deleted == False)
+            )
 
             if status_filter:
                 stmt = stmt.where(func.lower(TrainingBatch.status) == status_filter.strip().lower())
@@ -527,11 +771,16 @@ class ListTrainingBatchesTool(BaseTool):
             if search:
                 stmt = stmt.where(TrainingBatch.batch_name.ilike(f"%{search.strip()}%"))
                 count_stmt = count_stmt.where(TrainingBatch.batch_name.ilike(f"%{search.strip()}%"))
+            if owner_filter:
+                of = f"%{owner_filter.strip()}%"
+                ocond = or_(owner_user.full_name.ilike(of), owner_user.email.ilike(of))
+                stmt = stmt.where(ocond)
+                count_stmt = count_stmt.where(ocond)
 
             total_count = (await db.execute(count_stmt)).scalar() or 0
-            batches = (await db.execute(stmt.order_by(TrainingBatch.id.desc()).limit(limit))).scalars().all()
+            batches = (await db.execute(stmt.order_by(TrainingBatch.id.desc()).limit(limit))).all()
 
-            batch_ids = [b.id for b in batches]
+            batch_ids = [b.id for b, _, _ in batches]
             alloc_map: dict[int, dict[str, int]] = {bid: {} for bid in batch_ids}
             if batch_ids:
                 alloc_rows = (
@@ -554,18 +803,24 @@ class ListTrainingBatchesTool(BaseTool):
                     alloc_map.setdefault(bid, {})[st or "allocated"] = cnt
 
             items = []
-            for b in batches:
+            for b, oname, oemail in batches:
                 st_counts = alloc_map.get(b.id, {})
                 items.append(
                     {
                         "id": b.id,
                         "batch_name": b.batch_name,
                         "status": b.status,
+                        "owner_id": b.owner_id,
+                        "owner_name": oname,
+                        "owner_email": oemail,
                         "start_date": str(b.start_date) if b.start_date else None,
                         "approx_close_date": str(b.approx_close_date) if b.approx_close_date else None,
                         "disability_types": b.disability_types,
+                        "courses": b.courses,
                         "total_candidates": sum(st_counts.values()),
                         "status_breakdown": st_counts,
+                        "created_at": str(b.created_at),
+                        "updated_at": str(b.updated_at),
                     }
                 )
 
@@ -721,6 +976,10 @@ class GetMockInterviewResultsTool(BaseTool):
                 type="string",
                 description="Optional status filter (pending, cleared, re-test, rejected, absent)",
             ),
+            "interviewer": ToolParameterSchema(
+                type="string",
+                description="Optional interviewer name or email filter (partial match)",
+            ),
             "limit": ToolParameterSchema(type="integer", description="Max records (default 25, max 50)", default=25),
         },
         required_parameters=[],
@@ -731,12 +990,23 @@ class GetMockInterviewResultsTool(BaseTool):
             limit = _cap_limit(params.get("limit"), 25)
             batch_id = params.get("batch_id")
             status_filter = params.get("status")
+            interviewer_filter = params.get("interviewer")
 
+            int_user = aliased(User)
             base_cond = [TrainingMockInterview.is_deleted == False]
             if batch_id is not None:
                 base_cond.append(TrainingMockInterview.batch_id == int(batch_id))
             if status_filter:
                 base_cond.append(func.lower(TrainingMockInterview.status) == status_filter.strip().lower())
+            if interviewer_filter:
+                iv = f"%{interviewer_filter.strip()}%"
+                base_cond.append(
+                    or_(
+                        TrainingMockInterview.interviewer_name.ilike(iv),
+                        int_user.full_name.ilike(iv),
+                        int_user.email.ilike(iv),
+                    )
+                )
 
             agg_rows = (
                 await db.execute(
@@ -745,6 +1015,7 @@ class GetMockInterviewResultsTool(BaseTool):
                         func.count(TrainingMockInterview.id),
                         func.avg(TrainingMockInterview.overall_rating),
                     )
+                    .outerjoin(int_user, int_user.id == TrainingMockInterview.interviewer_id)
                     .where(and_(*base_cond))
                     .group_by(TrainingMockInterview.status)
                 )
@@ -760,9 +1031,16 @@ class GetMockInterviewResultsTool(BaseTool):
 
             rows = (
                 await db.execute(
-                    select(TrainingMockInterview, Candidate.name, TrainingBatch.batch_name)
+                    select(
+                        TrainingMockInterview,
+                        Candidate.name,
+                        TrainingBatch.batch_name,
+                        int_user.full_name,
+                        int_user.email,
+                    )
                     .join(Candidate, Candidate.id == TrainingMockInterview.candidate_id)
                     .join(TrainingBatch, TrainingBatch.id == TrainingMockInterview.batch_id)
+                    .outerjoin(int_user, int_user.id == TrainingMockInterview.interviewer_id)
                     .where(and_(*base_cond))
                     .order_by(TrainingMockInterview.interview_date.desc())
                     .limit(limit)
@@ -776,13 +1054,18 @@ class GetMockInterviewResultsTool(BaseTool):
                     "candidate_name": cname,
                     "batch_id": m.batch_id,
                     "batch_name": bname,
-                    "interviewer_name": m.interviewer_name,
+                    "interviewer_id": m.interviewer_id,
+                    "interviewer_name": m.interviewer_name or iname,
+                    "interviewer_email": iemail,
+                    "interview_type": m.interview_type,
+                    "interview_category": m.interview_category,
                     "status": m.status,
                     "overall_rating": m.overall_rating,
                     "interview_date": str(m.interview_date),
                     "feedback": m.feedback,
+                    "created_at": str(m.created_at),
                 }
-                for m, cname, bname in rows
+                for m, cname, bname, iname, iemail in rows
             ]
 
             total_count = sum(v["count"] for v in status_summary.values())
@@ -831,9 +1114,11 @@ class ListJobRolesTool(BaseTool):
             status_filter = params.get("status")
             search = params.get("search")
 
+            creator_user = aliased(User)
             stmt = (
-                select(JobRole, Company.name)
+                select(JobRole, Company.name, creator_user.full_name, creator_user.email)
                 .join(Company, Company.id == JobRole.company_id)
+                .outerjoin(creator_user, creator_user.id == JobRole.created_by_id)
                 .where(JobRole.is_deleted == False)
             )
             if status_filter:
@@ -843,7 +1128,7 @@ class ListJobRolesTool(BaseTool):
                 stmt = stmt.where(or_(JobRole.title.ilike(s), Company.name.ilike(s)))
 
             rows = (await db.execute(stmt.order_by(JobRole.id.desc()).limit(limit))).all()
-            jr_ids = [jr.id for jr, _ in rows]
+            jr_ids = [jr.id for jr, _, _, _ in rows]
 
             stage_map: dict[int, dict[str, int]] = {}
             if jr_ids:
@@ -869,7 +1154,7 @@ class ListJobRolesTool(BaseTool):
                     stage_map.setdefault(jid, {})[st_key] = cnt
 
             items = []
-            for jr, comp_name in rows:
+            for jr, comp_name, c_name, c_email in rows:
                 stages = stage_map.get(jr.id, {})
                 items.append(
                     {
@@ -882,6 +1167,11 @@ class ListJobRolesTool(BaseTool):
                         "close_date": str(jr.close_date) if jr.close_date else None,
                         "location": jr.location,
                         "salary_range": jr.salary_range,
+                        "created_by_id": jr.created_by_id,
+                        "created_by_name": c_name,
+                        "created_by_email": c_email,
+                        "created_at": str(jr.created_at),
+                        "updated_at": str(jr.updated_at),
                         "total_mapped_candidates": sum(stages.values()),
                         "pipeline_stage_counts": stages,
                     }
@@ -946,9 +1236,11 @@ class GetJobRolePipelineTool(BaseTool):
 
             jr, comp_name = jr_row
 
+            mapper_user = aliased(User)
             pm_stmt = (
-                select(PlacementMapping, Candidate)
+                select(PlacementMapping, Candidate, mapper_user.full_name, mapper_user.email)
                 .join(Candidate, Candidate.id == PlacementMapping.candidate_id)
+                .outerjoin(mapper_user, mapper_user.id == PlacementMapping.mapped_by_id)
                 .where(
                     and_(
                         PlacementMapping.job_role_id == jr.id,
@@ -966,7 +1258,7 @@ class GetJobRolePipelineTool(BaseTool):
             candidates_list = []
             now_utc = datetime.utcnow()
 
-            for pm, cand in pm_rows:
+            for pm, cand, m_name, m_email in pm_rows:
                 st = str(pm.status.value if hasattr(pm.status, "value") else pm.status)
                 stage_counts[st] = stage_counts.get(st, 0) + 1
                 ref_dt = pm.mapped_at.replace(tzinfo=None) if pm.mapped_at else now_utc
@@ -983,7 +1275,11 @@ class GetJobRolePipelineTool(BaseTool):
                             "stage": st,
                             "priority": pm.priority,
                             "match_score": pm.match_score,
+                            "mapped_by_id": pm.mapped_by_id,
+                            "mapped_by_name": m_name,
+                            "mapped_by_email": m_email,
                             "mapped_at": str(pm.mapped_at),
+                            "updated_at": str(pm.updated_at),
                             "days_in_pipeline": days_in_pipeline,
                             "notes": pm.notes,
                         }
@@ -1074,12 +1370,21 @@ class GetInterviewsAndOffersTool(BaseTool):
                 for r in off_agg
             ]
 
+            offered_by_user = aliased(User)
             recent_offers_rows = (
                 await db.execute(
-                    select(PlacementOffer, Candidate.name, JobRole.title, Company.name)
+                    select(
+                        PlacementOffer,
+                        Candidate.name,
+                        JobRole.title,
+                        Company.name,
+                        offered_by_user.full_name,
+                        offered_by_user.email,
+                    )
                     .join(Candidate, Candidate.id == PlacementOffer.candidate_id)
                     .join(JobRole, JobRole.id == PlacementOffer.job_role_id)
                     .join(Company, Company.id == JobRole.company_id)
+                    .outerjoin(offered_by_user, offered_by_user.id == PlacementOffer.offered_by_id)
                     .where(and_(*off_cond))
                     .order_by(PlacementOffer.id.desc())
                     .limit(limit)
@@ -1107,9 +1412,14 @@ class GetInterviewsAndOffersTool(BaseTool):
                         if o.joining_status
                         else None
                     ),
+                    "offer_date": str(o.offer_date) if o.offer_date else None,
                     "joining_date": str(o.joining_date) if o.joining_date else None,
+                    "offered_by_id": o.offered_by_id,
+                    "offered_by_name": ob_name,
+                    "offered_by_email": ob_email,
+                    "created_at": str(o.created_at),
                 }
-                for o, cname, jtitle, comp_name in recent_offers_rows
+                for o, cname, jtitle, comp_name, ob_name, ob_email in recent_offers_rows
             ]
 
             return ToolResult(

@@ -49,6 +49,28 @@ GLOSSARY_DATA: dict[str, Any] = {
         "developer",
         "marketing",
     ],
+    "auditable_modules": {
+        "screening": "candidate_screenings.screened_by_id -> users.id",
+        "counseling": "candidate_counseling.counselor_id -> users.id (fallback: counselor_name)",
+        "candidates": "candidate_assignments.user_id -> users.id (sourcing owner)",
+        "documents": "candidate_documents.uploaded_by_id -> users.id",
+        "training_batches": "training_batches.owner_id -> users.id",
+        "training_allocations": "training_batches.owner_id -> users.id",
+        "attendance": "training_batch_plans.trainer_user_id -> users.id (fallback: trainer / batch owner)",
+        "training_assignments": "training_assignments.trainer_id -> users.id",
+        "mock_interviews": "training_mock_interviews.interviewer_id -> users.id (fallback: interviewer_name)",
+        "candidate_analysis": "training_candidate_analysis.analyst_name / batch owner",
+        "job_roles": "job_roles.created_by_id -> users.id",
+        "placement_mappings": "placement_mappings.mapped_by_id -> users.id",
+        "placement_interviews": "placement_interviews.interviewer_id / scheduled_by_id -> users.id",
+        "placement_offers": "placement_offers.offered_by_id -> users.id",
+        "dsr_entries": "dsr_entries.user_id -> users.id",
+        "dsr_activities": "dsr_activity_assignments / assigned_to / project.owner_id -> users.id",
+        "crm_leads": "leads.assigned_to -> users.id",
+        "crm_deals": "deals.assigned_to -> users.id",
+        "crm_tasks": "crm_tasks.assigned_to -> users.id (also created_by)",
+        "tickets": "tickets.user_id -> users.id",
+    },
 }
 
 
