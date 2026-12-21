@@ -90,6 +90,7 @@ NON_EMPTY_SENTINELS = {"__non_empty__", "__present__"}
 
 AUDITABLE_MODULES = [
     "screening",
+    "unscreened_candidates",
     "counseling",
     "candidates",
     "documents",
@@ -113,6 +114,7 @@ AUDITABLE_MODULES = [
 
 MODULE_ATTRIBUTION_META: dict[str, str] = {
     "screening": "candidate_screenings.screened_by_id -> users.id",
+    "unscreened_candidates": "candidate_assignments.user_id -> users.id (sourcing owner; NULL = no staff assigned)",
     "counseling": "candidate_counseling.counselor_id -> users.id (fallback: counselor_name)",
     "candidates": "candidate_assignments.user_id -> users.id (sourcing owner)",
     "documents": "candidate_documents.uploaded_by_id -> users.id",
@@ -696,20 +698,48 @@ async def _query_and_evaluate_module(
             conds.append(Candidate.id == candidate_id)
         if staff_id is not None:
             conds.append(CandidateAssignment.user_id == staff_id)
+        if status_values:
+            if any(v in ("not_screened", "not screened", "unscreened") for v in status_values):
+                conds.append(CandidateScreening.id.is_(None))
+            elif status_values == ["screened"]:
+                conds.append(CandidateScreening.id.is_not(None))
+            else:
+                _apply_status_filter(conds, CandidateScreening.status, status_values, coalesce_empty=True)
         if search_pat:
-            conds.append(or_(Candidate.name.ilike(search_pat), Candidate.email.ilike(search_pat), Candidate.phone.ilike(search_pat)))
+            conds.append(
+                or_(Candidate.name.ilike(search_pat), Candidate.email.ilike(search_pat), Candidate.phone.ilike(search_pat))
+            )
         _apply_date_bounds(conds, Candidate.created_at, start_dt, end_dt)
         sf = _staff_filter_clause(staff_terms, user_alias=u)
         if sf is not None:
             conds.append(sf)
 
         base = (
-            select(Candidate, CandidateAssignment.user_id, u.full_name, u.email, u.role)
+            select(
+                Candidate,
+                CandidateAssignment.user_id,
+                CandidateAssignment.assigned_at,
+                u.full_name,
+                u.email,
+                u.role,
+                CandidateScreening.id,
+                CandidateScreening.status,
+                CandidateCounseling.id,
+                CandidateCounseling.status,
+            )
             .outerjoin(
                 CandidateAssignment,
                 and_(CandidateAssignment.candidate_id == Candidate.id, CandidateAssignment.is_deleted == False),
             )
             .outerjoin(u, u.id == CandidateAssignment.user_id)
+            .outerjoin(
+                CandidateScreening,
+                and_(CandidateScreening.candidate_id == Candidate.id, CandidateScreening.is_deleted == False),
+            )
+            .outerjoin(
+                CandidateCounseling,
+                and_(CandidateCounseling.candidate_id == Candidate.id, CandidateCounseling.is_deleted == False),
+            )
             .where(and_(*conds))
         )
         total = (
@@ -720,12 +750,16 @@ async def _query_and_evaluate_module(
                     and_(CandidateAssignment.candidate_id == Candidate.id, CandidateAssignment.is_deleted == False),
                 )
                 .outerjoin(u, u.id == CandidateAssignment.user_id)
+                .outerjoin(
+                    CandidateScreening,
+                    and_(CandidateScreening.candidate_id == Candidate.id, CandidateScreening.is_deleted == False),
+                )
                 .where(and_(*conds))
             )
         ).scalar() or 0
         rows = (await db.execute(base.order_by(Candidate.id.desc()).limit(max_rows))).all()
 
-        for cand, assigned_uid, uname, uemail, urole in rows:
+        for cand, assigned_uid, asg_at, uname, uemail, urole, scr_id, scr_st, coun_id, coun_st in rows:
             issues = []
             if assigned_uid is None:
                 issues.append("unassigned_sourcing_owner")
@@ -739,12 +773,24 @@ async def _query_and_evaluate_module(
             if _is_empty(cand.guardian_details):
                 issues.append("missing_guardian_details")
 
+            is_screened = scr_id is not None
+            scr_label = (scr_st or "In Progress") if is_screened else "Not Screened"
+            is_counselled = coun_id is not None
+            coun_label = (coun_st or "pending") if is_counselled else "Not Counselled"
+            asg_status = "Assigned" if assigned_uid is not None else "Unassigned"
+            reg_naive = _to_naive_utc(cand.created_at)
+            reg_date = reg_naive.strftime("%Y-%m-%d") if reg_naive else None
+            reg_month = reg_naive.strftime("%Y-%m") if reg_naive else None
+
             ident = _staff_identity(assigned_uid, uname, uemail, urole)
             items.append({
                 "record_id": cand.id,
                 "entity_ref": f"Candidate #{cand.id} ({cand.name})",
                 **ident,
-                "status": "registered",
+                "assigned_to_id": assigned_uid,
+                "assigned_to_name": uname,
+                "assigned_to_email": uemail,
+                "status": scr_label,
                 "created_at": _iso(cand.created_at),
                 "updated_at": _iso(cand.updated_at),
                 "issues": issues,
@@ -754,6 +800,15 @@ async def _query_and_evaluate_module(
                     "phone": cand.phone,
                     "city": cand.city,
                     "dob": _iso(cand.dob),
+                    "registered_date": reg_date,
+                    "registered_month": reg_month,
+                    "is_screened": is_screened,
+                    "screening_status": scr_label,
+                    "is_counselled": is_counselled,
+                    "counseling_status": coun_label,
+                    "assignment_status": asg_status,
+                    "assigned_to_name": uname,
+                    "assigned_at": _iso(asg_at),
                     "has_disability_details": not _is_empty(cand.disability_details),
                     "has_education_details": not _is_empty(cand.education_details),
                 },
@@ -774,9 +829,164 @@ async def _query_and_evaluate_module(
                     "education_details": cand.education_details,
                     "work_experience": cand.work_experience,
                     "other": cand.other,
+                    "is_screened": is_screened,
+                    "screening_status": scr_label,
+                    "is_counselled": is_counselled,
+                    "counseling_status": coun_label,
+                    "assignment_status": asg_status,
                     "assigned_to_id": assigned_uid,
                     "assigned_to_name": uname,
                     "assigned_to_email": uemail,
+                    "assigned_at": _iso(asg_at),
+                    "registered_date": reg_date,
+                    "registered_month": reg_month,
+                    "created_at": _iso(cand.created_at),
+                    "updated_at": _iso(cand.updated_at),
+                },
+            })
+
+    elif module == "unscreened_candidates":
+        u = aliased(User)
+        u_by = aliased(User)
+        conds = [Candidate.is_deleted == False, CandidateScreening.id.is_(None)]
+        if record_id is not None:
+            conds.append(Candidate.id == record_id)
+        if candidate_id is not None:
+            conds.append(Candidate.id == candidate_id)
+        if staff_id is not None:
+            conds.append(CandidateAssignment.user_id == staff_id)
+        if status_values:
+            if "assigned" in status_values and "unassigned" not in status_values:
+                conds.append(CandidateAssignment.user_id.is_not(None))
+            elif "unassigned" in status_values and "assigned" not in status_values:
+                conds.append(CandidateAssignment.user_id.is_(None))
+        if search_pat:
+            conds.append(
+                or_(
+                    Candidate.name.ilike(search_pat),
+                    Candidate.email.ilike(search_pat),
+                    Candidate.phone.ilike(search_pat),
+                    Candidate.city.ilike(search_pat),
+                )
+            )
+        _apply_date_bounds(conds, Candidate.created_at, start_dt, end_dt)
+        sf = _staff_filter_clause(staff_terms, user_alias=u)
+        if sf is not None:
+            conds.append(sf)
+
+        base = (
+            select(
+                Candidate,
+                CandidateAssignment.user_id,
+                CandidateAssignment.assigned_at,
+                u.full_name,
+                u.email,
+                u.role,
+                u_by.full_name,
+            )
+            .outerjoin(
+                CandidateScreening,
+                and_(CandidateScreening.candidate_id == Candidate.id, CandidateScreening.is_deleted == False),
+            )
+            .outerjoin(
+                CandidateAssignment,
+                and_(CandidateAssignment.candidate_id == Candidate.id, CandidateAssignment.is_deleted == False),
+            )
+            .outerjoin(u, u.id == CandidateAssignment.user_id)
+            .outerjoin(u_by, u_by.id == CandidateAssignment.assigned_by_id)
+            .where(and_(*conds))
+        )
+        total = (
+            await db.execute(
+                select(func.count(Candidate.id))
+                .outerjoin(
+                    CandidateScreening,
+                    and_(CandidateScreening.candidate_id == Candidate.id, CandidateScreening.is_deleted == False),
+                )
+                .outerjoin(
+                    CandidateAssignment,
+                    and_(CandidateAssignment.candidate_id == Candidate.id, CandidateAssignment.is_deleted == False),
+                )
+                .outerjoin(u, u.id == CandidateAssignment.user_id)
+                .where(and_(*conds))
+            )
+        ).scalar() or 0
+        rows = (await db.execute(base.order_by(Candidate.created_at.desc(), Candidate.id.desc()).limit(max_rows))).all()
+
+        for cand, assigned_uid, asg_at, uname, uemail, urole, asg_by_name in rows:
+            is_assigned = assigned_uid is not None
+            asg_status = "Assigned" if is_assigned else "Unassigned"
+            reg_naive = _to_naive_utc(cand.created_at)
+            asg_naive = _to_naive_utc(asg_at)
+            reg_date = reg_naive.strftime("%Y-%m-%d") if reg_naive else None
+            reg_month = reg_naive.strftime("%Y-%m") if reg_naive else None
+            days_reg = max(0, (now_naive_utc - reg_naive).days) if reg_naive else None
+            days_asg = max(0, (now_naive_utc - asg_naive).days) if asg_naive else None
+
+            issues = []
+            if not is_assigned:
+                issues.append("unassigned_no_staff")
+                if days_reg is not None and days_reg > 30:
+                    issues.append("unassigned_waiting_over_30d")
+                elif days_reg is not None and days_reg > 7:
+                    issues.append("unassigned_waiting_over_7d")
+            else:
+                wait_days = days_asg if days_asg is not None else days_reg
+                if wait_days is not None and wait_days > 30:
+                    issues.append("assigned_not_screened_over_30d")
+                elif wait_days is not None and wait_days > 7:
+                    issues.append("assigned_not_screened_over_7d")
+
+            ident = {
+                "staff_id": assigned_uid,
+                "staff_name": uname or ("Unassigned (No Staff)" if not is_assigned else f"User #{assigned_uid}"),
+                "staff_email": uemail,
+                "staff_role": _enum_str(urole),
+            }
+            items.append({
+                "record_id": cand.id,
+                "entity_ref": f"Candidate #{cand.id} ({cand.name})",
+                **ident,
+                "assigned_to_id": assigned_uid,
+                "assigned_to_name": uname,
+                "assigned_to_email": uemail,
+                "status": asg_status,
+                "created_at": _iso(cand.created_at),
+                "updated_at": _iso(cand.updated_at),
+                "issues": issues,
+                "field_snapshot": {
+                    "name": cand.name,
+                    "email": cand.email,
+                    "phone": cand.phone,
+                    "city": cand.city,
+                    "registered_date": reg_date,
+                    "registered_month": reg_month,
+                    "days_since_registered": days_reg,
+                    "assignment_status": asg_status,
+                    "assigned_to_name": uname,
+                    "assigned_at": _iso(asg_at),
+                    "days_since_assigned": days_asg,
+                },
+                "full_record": {
+                    "id": cand.id,
+                    "name": cand.name,
+                    "gender": cand.gender,
+                    "email": cand.email,
+                    "phone": cand.phone,
+                    "city": cand.city,
+                    "state": cand.state,
+                    "registered_at": _iso(cand.created_at),
+                    "registered_date": reg_date,
+                    "registered_month": reg_month,
+                    "days_since_registered": days_reg,
+                    "screening_status": "Not Screened",
+                    "assignment_status": asg_status,
+                    "assigned_to_id": assigned_uid,
+                    "assigned_to_name": uname,
+                    "assigned_to_email": uemail,
+                    "assigned_by_name": asg_by_name,
+                    "assigned_at": _iso(asg_at),
+                    "days_since_assigned": days_asg,
                     "created_at": _iso(cand.created_at),
                     "updated_at": _iso(cand.updated_at),
                 },

@@ -17,7 +17,7 @@ class MCPSettings:
 
     def __init__(self) -> None:
         self.SERVER_NAME: str = "winvinaya-mis-mcp"
-        self.SERVER_VERSION: str = "1.2.0"
+        self.SERVER_VERSION: str = "1.3.0"
 
         self.MCP_ISSUER_URL: str = (
             os.getenv("MCP_ISSUER_URL") or settings.MCP_ISSUER_URL

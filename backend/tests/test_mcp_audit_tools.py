@@ -22,6 +22,7 @@ from app.ai.mcp.tools.audit_tools import (
     ListStaffUsersTool,
 )
 from app.mcp_server.guard import cap_rows_and_count
+from app.ai.mcp.tools.candidate_tools import SearchCandidatesTool
 from app.ai.mcp.tools.mis_tools import (
     GetCandidateProfileTool,
     GetScreeningFunnelTool,
@@ -888,14 +889,179 @@ async def test_aggregate_module_field_full_dataset_over_50_rejected(seeded_env):
 async def test_mcp_version_and_health_tool_inventory():
     import json
 
-    assert mcp_settings.SERVER_VERSION == "1.2.0"
+    assert mcp_settings.SERVER_VERSION == "1.3.0"
     resp = await mcp_health()
     body = json.loads(resp.body.decode("utf-8"))
-    assert body["version"] == "1.2.0"
+    assert body["version"] == "1.3.0"
     assert body["tool_count"] == 27
     assert "aggregate_module_field" in body["tools"]
     assert "audit_module_data" in body["tools"]
     assert "list_module_records" in body["tools"]
     assert "list_staff_users" in body["tools"]
     assert "get_activity_audit_logs" in body["tools"]
+
+
+@pytest.mark.asyncio
+async def test_unscreened_candidates_full_report_funnel_search_and_audit(seeded_env):
+    """Verify full unscreened/not-screened reporting via funnel, search_candidates, and audit tools."""
+    db = seeded_env["db"]
+    admin = seeded_env["admin"]
+    rathna = seeded_env["rathna"]
+    mari = seeded_env["mari"]
+
+    now = datetime.now(timezone.utc)
+    # Seed 4 unscreened candidates (c1-c4 in seeded_env all have CandidateScreening rows):
+    # - u1: assigned to Rathna, registered 45 days ago, assigned 40 days ago
+    # - u2: assigned to Mari, registered 3 days ago, assigned 2 days ago
+    # - u3: unassigned, registered 60 days ago
+    # - u4: unassigned, registered today
+    u1 = Candidate(
+        name="Unscr Old Assigned",
+        gender="Male",
+        email="u1@example.com",
+        phone="7000000001",
+        pincode="560001",
+        city="Bengaluru",
+        district="Bengaluru Urban",
+        state="Karnataka",
+        created_at=now - timedelta(days=45),
+        updated_at=now - timedelta(days=45),
+    )
+    u2 = Candidate(
+        name="Unscr New Assigned",
+        gender="Female",
+        email="u2@example.com",
+        phone="7000000002",
+        pincode="600001",
+        city="Chennai",
+        district="Chennai",
+        state="Tamil Nadu",
+        created_at=now - timedelta(days=3),
+        updated_at=now - timedelta(days=3),
+    )
+    u3 = Candidate(
+        name="Unscr Old Unassigned",
+        gender="Male",
+        email="u3@example.com",
+        phone="7000000003",
+        pincode="500001",
+        city="Hyderabad",
+        district="Hyderabad",
+        state="Telangana",
+        created_at=now - timedelta(days=60),
+        updated_at=now - timedelta(days=60),
+    )
+    u4 = Candidate(
+        name="Unscr New Unassigned",
+        gender="Female",
+        email="u4@example.com",
+        phone="7000000004",
+        pincode="560002",
+        city="Mysuru",
+        district="Mysuru",
+        state="Karnataka",
+        created_at=now,
+        updated_at=now,
+    )
+    db.add_all([u1, u2, u3, u4])
+    await db.flush()
+
+    db.add_all([
+        CandidateAssignment(
+            candidate_id=u1.id,
+            user_id=rathna.id,
+            assigned_by_id=admin.id,
+            assigned_at=now - timedelta(days=40),
+        ),
+        CandidateAssignment(
+            candidate_id=u2.id,
+            user_id=mari.id,
+            assigned_by_id=admin.id,
+            assigned_at=now - timedelta(days=2),
+        ),
+    ])
+    await db.commit()
+
+    # 1. Existing cached tool: get_screening_funnel
+    funnel = await GetScreeningFunnelTool().execute({}, db, admin)
+    assert funnel.success is True
+    f_data, _ = cap_rows_and_count(funnel.data, max_rows=50)
+    assert f_data["unscreened"] == 4
+
+    us = f_data["unscreened_summary"]
+    assert us["total_unscreened"] == 4
+    assert us["assigned_count"] == 2
+    assert us["unassigned_count"] == 2
+    assert us["oldest_registered_at"] is not None
+    assert us["newest_registered_at"] is not None
+    assert us["age_buckets"]["0_7_days"] == 2
+    assert us["age_buckets"]["31_90_days"] == 2
+    assert sum(v["total"] for v in us["by_registered_month"].values()) == 4
+    assert sum(v["total"] for v in us["by_registered_date"].values()) == 4
+
+    by_staff = {r["staff_name"]: r for r in f_data["unscreened_by_staff"]}
+    assert by_staff["Rathna Devi"]["total_unscreened"] == 1
+    assert by_staff["Mari Muthu"]["total_unscreened"] == 1
+    assert by_staff["Unassigned (No Staff)"]["total_unscreened"] == 2
+
+    # 2. Existing cached tool: search_candidates filtered to not_screened
+    sr_asg = await SearchCandidatesTool().execute(
+        {"screening_status": "not_screened", "assignment_status": "assigned"},
+        db,
+        admin,
+    )
+    assert sr_asg.success is True
+    assert sr_asg.data["total_matching"] == 2
+    asg_names = {c["name"] for c in sr_asg.data["candidates"]}
+    assert asg_names == {"Unscr Old Assigned", "Unscr New Assigned"}
+    assert all(c["screening_status"] == "Not Screened" for c in sr_asg.data["candidates"])
+    assert all(c["registered_date"] is not None for c in sr_asg.data["candidates"])
+    assert all(c["assigned_to_name"] in ("Rathna Devi", "Mari Muthu") for c in sr_asg.data["candidates"])
+
+    sr_unasg = await SearchCandidatesTool().execute(
+        {"screening_status": "not_screened", "assignment_status": "unassigned"},
+        db,
+        admin,
+    )
+    assert sr_unasg.success is True
+    assert sr_unasg.data["total_matching"] == 2
+    assert {c["name"] for c in sr_unasg.data["candidates"]} == {"Unscr Old Unassigned", "Unscr New Unassigned"}
+
+    # 3. audit_module_data(module="unscreened_candidates")
+    audit = await AuditModuleDataTool().execute({"module": "unscreened_candidates"}, db, admin)
+    assert audit.success is True
+    assert audit.data["overall_summary"]["total_records"] == 4
+    iss = audit.data["overall_summary"]["issue_counts"]
+    assert iss["unassigned_no_staff"] == 2
+    assert iss["unassigned_waiting_over_30d"] == 1
+    assert iss["assigned_not_screened_over_30d"] == 1
+
+    # 4. aggregate_module_field(module="unscreened_candidates") & list_module_records
+    agg = await AggregateModuleFieldTool().execute(
+        {"module": "unscreened_candidates", "group_by": "registered_month", "cross_tab_by": "staff"},
+        db,
+        admin,
+    )
+    assert agg.success is True
+    assert agg.data["total_matching_records"] == 4
+    assert sum(agg.data["value_counts"].values()) == 4
+
+    list_unasg = await ListModuleRecordsTool().execute(
+        {"module": "unscreened_candidates", "status": "unassigned"},
+        db,
+        admin,
+    )
+    assert list_unasg.success is True
+    assert list_unasg.data["total_count"] == 2
+    assert all(r["assignment_status"] == "Unassigned" for r in list_unasg.data["records"])
+
+    # 5. list_module_records(module="candidates", status="Not Screened")
+    cand_unscr = await ListModuleRecordsTool().execute(
+        {"module": "candidates", "status": "Not Screened"},
+        db,
+        admin,
+    )
+    assert cand_unscr.success is True
+    assert cand_unscr.data["total_count"] == 4
+    assert all(r["screening_status"] == "Not Screened" for r in cand_unscr.data["records"])
 

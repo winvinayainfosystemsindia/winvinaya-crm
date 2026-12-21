@@ -14,7 +14,7 @@ Read-only tools exposing WinVinaya MIS metrics and records across:
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, TYPE_CHECKING
 
 from sqlalchemy import and_, func, or_, select
@@ -545,9 +545,11 @@ class GetScreeningFunnelTool(BaseTool):
         description=(
             "Get candidate screening and counseling funnel metrics: total registered, not yet screened, "
             "screening status breakdown, consent breakdown, counseling status breakdown, per-staff breakdowns "
-            "(`screening_by_staff` and `counseling_by_staff`), and full-dataset Reason / Classification breakdowns "
+            "(`screening_by_staff` and `counseling_by_staff`), full-dataset Reason / Classification breakdowns "
             "(`screening_by_reason`, `rejected_reason_summary`, `rejected_reason_by_staff`, and "
-            "`in_progress_reason_by_staff`) across all records without hitting the 50-row cap."
+            "`in_progress_reason_by_staff`), AND full-dataset unscreened/not-screened breakdowns "
+            "(`unscreened_summary` with registration dates, months, age buckets, assigned vs unassigned counts, "
+            "and `unscreened_by_staff`)."
         ),
         category="candidate",
         is_read_only=True,
@@ -818,17 +820,191 @@ class GetScreeningFunnelTool(BaseTool):
                 in_progress_reason_by_staff.append(ip_entry)
             in_progress_reason_by_staff.sort(key=lambda x: x["total_in_progress"], reverse=True)
 
+            # Full-dataset Unscreened / Not Screened breakdown (assigned vs unassigned + registration dates)
+            def _to_naive_utc(dt: Any) -> datetime | None:
+                if dt is None:
+                    return None
+                if isinstance(dt, datetime):
+                    if dt.tzinfo is not None:
+                        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+                    return dt
+                return None
+
+            def _age_bucket(days: int) -> str:
+                if days <= 7:
+                    return "0_7_days"
+                if days <= 30:
+                    return "8_30_days"
+                if days <= 90:
+                    return "31_90_days"
+                return "over_90_days"
+
+            now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+            unscr_u = aliased(User)
+            unscr_rows = (
+                await db.execute(
+                    select(
+                        Candidate.id,
+                        Candidate.created_at,
+                        CandidateAssignment.user_id,
+                        CandidateAssignment.assigned_at,
+                        unscr_u.full_name,
+                        unscr_u.email,
+                    )
+                    .outerjoin(
+                        CandidateScreening,
+                        and_(
+                            CandidateScreening.candidate_id == Candidate.id,
+                            CandidateScreening.is_deleted == False,
+                        ),
+                    )
+                    .outerjoin(
+                        CandidateAssignment,
+                        and_(
+                            CandidateAssignment.candidate_id == Candidate.id,
+                            CandidateAssignment.is_deleted == False,
+                        ),
+                    )
+                    .outerjoin(unscr_u, unscr_u.id == CandidateAssignment.user_id)
+                    .where(and_(*cand_cond, CandidateScreening.id.is_(None)))
+                )
+            ).all()
+
+            unscr_total = len(unscr_rows)
+            unscr_assigned = 0
+            unscr_unassigned = 0
+            unscr_age_buckets = {
+                "0_7_days": 0,
+                "8_30_days": 0,
+                "31_90_days": 0,
+                "over_90_days": 0,
+            }
+            unscr_by_month: dict[str, dict[str, int]] = {}
+            unscr_by_date: dict[str, dict[str, int]] = {}
+            oldest_reg: datetime | None = None
+            newest_reg: datetime | None = None
+            unscr_staff_map: dict[Any, dict[str, Any]] = {}
+
+            for _cid, c_created, asg_uid, asg_at, asg_name, asg_email in unscr_rows:
+                is_assigned = asg_uid is not None
+                if is_assigned:
+                    unscr_assigned += 1
+                else:
+                    unscr_unassigned += 1
+
+                reg_dt = _to_naive_utc(c_created)
+                asg_dt = _to_naive_utc(asg_at)
+                if reg_dt is not None:
+                    if oldest_reg is None or reg_dt < oldest_reg:
+                        oldest_reg = reg_dt
+                    if newest_reg is None or reg_dt > newest_reg:
+                        newest_reg = reg_dt
+                    age_days = max(0, (now_naive - reg_dt).days)
+                    bucket = _age_bucket(age_days)
+                    unscr_age_buckets[bucket] += 1
+
+                    m_key = reg_dt.strftime("%Y-%m")
+                    d_key = reg_dt.strftime("%Y-%m-%d")
+                    m_entry = unscr_by_month.setdefault(m_key, {"total": 0, "assigned": 0, "unassigned": 0})
+                    d_entry = unscr_by_date.setdefault(d_key, {"total": 0, "assigned": 0, "unassigned": 0})
+                    m_entry["total"] += 1
+                    d_entry["total"] += 1
+                    if is_assigned:
+                        m_entry["assigned"] += 1
+                        d_entry["assigned"] += 1
+                    else:
+                        m_entry["unassigned"] += 1
+                        d_entry["unassigned"] += 1
+                else:
+                    bucket = None
+                    m_key = None
+
+                s_name = asg_name or ("Unassigned (No Staff)" if not is_assigned else f"User #{asg_uid}")
+                s_key = (asg_uid, s_name, asg_email)
+                su_entry = unscr_staff_map.setdefault(
+                    s_key,
+                    {
+                        "staff_id": asg_uid,
+                        "staff_name": s_name,
+                        "staff_email": asg_email,
+                        "total_unscreened": 0,
+                        "_oldest_reg": None,
+                        "_newest_reg": None,
+                        "_oldest_asg": None,
+                        "_newest_asg": None,
+                        "age_buckets": {
+                            "0_7_days": 0,
+                            "8_30_days": 0,
+                            "31_90_days": 0,
+                            "over_90_days": 0,
+                        },
+                        "by_registered_month": {},
+                    },
+                )
+                su_entry["total_unscreened"] += 1
+                if bucket is not None:
+                    su_entry["age_buckets"][bucket] += 1
+                if m_key is not None:
+                    su_entry["by_registered_month"][m_key] = su_entry["by_registered_month"].get(m_key, 0) + 1
+                if reg_dt is not None:
+                    if su_entry["_oldest_reg"] is None or reg_dt < su_entry["_oldest_reg"]:
+                        su_entry["_oldest_reg"] = reg_dt
+                    if su_entry["_newest_reg"] is None or reg_dt > su_entry["_newest_reg"]:
+                        su_entry["_newest_reg"] = reg_dt
+                if asg_dt is not None:
+                    if su_entry["_oldest_asg"] is None or asg_dt < su_entry["_oldest_asg"]:
+                        su_entry["_oldest_asg"] = asg_dt
+                    if su_entry["_newest_asg"] is None or asg_dt > su_entry["_newest_asg"]:
+                        su_entry["_newest_asg"] = asg_dt
+
+            unscreened_summary = {
+                "total_unscreened": unscr_total,
+                "assigned_count": unscr_assigned,
+                "unassigned_count": unscr_unassigned,
+                "oldest_registered_at": oldest_reg.isoformat() if oldest_reg else None,
+                "newest_registered_at": newest_reg.isoformat() if newest_reg else None,
+                "age_buckets": unscr_age_buckets,
+                "by_registered_month": dict(sorted(unscr_by_month.items())),
+                "by_registered_date": dict(sorted(unscr_by_date.items())),
+            }
+
+            unscreened_by_staff = []
+            for su_entry in unscr_staff_map.values():
+                unscreened_by_staff.append(
+                    {
+                        "staff_id": su_entry["staff_id"],
+                        "staff_name": su_entry["staff_name"],
+                        "staff_email": su_entry["staff_email"],
+                        "total_unscreened": su_entry["total_unscreened"],
+                        "oldest_registered_at": (
+                            su_entry["_oldest_reg"].isoformat() if su_entry["_oldest_reg"] else None
+                        ),
+                        "newest_registered_at": (
+                            su_entry["_newest_reg"].isoformat() if su_entry["_newest_reg"] else None
+                        ),
+                        "oldest_assigned_at": (
+                            su_entry["_oldest_asg"].isoformat() if su_entry["_oldest_asg"] else None
+                        ),
+                        "newest_assigned_at": (
+                            su_entry["_newest_asg"].isoformat() if su_entry["_newest_asg"] else None
+                        ),
+                        "age_buckets": su_entry["age_buckets"],
+                        "by_registered_month": dict(sorted(su_entry["by_registered_month"].items())),
+                    }
+                )
+            unscreened_by_staff.sort(key=lambda x: x["total_unscreened"], reverse=True)
+
             return ToolResult(
                 success=True,
                 message=(
                     f"Funnel: {total_cand} registered, {total_screened} screened "
-                    f"({max(0, total_cand - total_screened)} unscreened), "
+                    f"({unscr_total} unscreened: {unscr_assigned} assigned, {unscr_unassigned} unassigned), "
                     f"{sum(counseling_counts.values())} counselled."
                 ),
                 data={
                     "total_registered": total_cand,
                     "total_screened": total_screened,
-                    "unscreened": max(0, total_cand - total_screened),
+                    "unscreened": unscr_total,
                     "screening_by_status": screening_counts,
                     "consent_by_status": consent_counts,
                     "counseling_by_status": counseling_counts,
@@ -838,6 +1014,8 @@ class GetScreeningFunnelTool(BaseTool):
                     "rejected_reason_summary": rejected_reason_summary,
                     "rejected_reason_by_staff": rejected_reason_by_staff,
                     "in_progress_reason_by_staff": in_progress_reason_by_staff,
+                    "unscreened_summary": unscreened_summary,
+                    "unscreened_by_staff": unscreened_by_staff,
                 },
             )
         except Exception as e:

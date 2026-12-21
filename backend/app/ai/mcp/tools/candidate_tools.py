@@ -27,16 +27,35 @@ logger = logging.getLogger(__name__)
 class SearchCandidatesTool(BaseTool):
     """
     Search for registered candidates or get registration statistics (counts).
+    Supports filtering by screening status (e.g. 'not_screened'), assignment status
+    ('assigned' / 'unassigned'), and assigned staff name/email.
     """
     definition = ToolDefinition(
         name="search_candidates",
-        description="Search for registered candidates by name/email/phone, or get total registration counts and demographic breakdowns.",
+        description=(
+            "Search and list registered candidates by name/email/phone/city, with optional filters for "
+            "`screening_status` ('not_screened', 'screened', 'Completed', 'Rejected', 'In Progress'), "
+            "`assignment_status` ('assigned' or 'unassigned'), `assigned_to` (staff name/email), and pagination "
+            "(`offset`, `limit` up to 50). Returns registration date, screening status, and assigned staff per candidate."
+        ),
         category="placement",
         is_read_only=True,
         parameters={
             "query": ToolParameterSchema(
-                type="string", 
+                type="string",
                 description="Search term (name, email, phone, or city)"
+            ),
+            "screening_status": ToolParameterSchema(
+                type="string",
+                description="Optional filter: 'not_screened' / 'unscreened', 'screened', or a specific screening status ('Completed', 'Rejected', 'In Progress')"
+            ),
+            "assignment_status": ToolParameterSchema(
+                type="string",
+                description="Optional filter: 'assigned' (has sourcing staff) or 'unassigned' (no staff assigned)"
+            ),
+            "assigned_to": ToolParameterSchema(
+                type="string",
+                description="Optional staff name/username/email filter (supports comma-separated names)"
             ),
             "include_stats": ToolParameterSchema(
                 type="boolean",
@@ -45,60 +64,193 @@ class SearchCandidatesTool(BaseTool):
             ),
             "limit": ToolParameterSchema(
                 type="integer",
-                description="Number of records to return (default 10)",
+                description="Number of records to return (default 10, max 50)",
                 default=10
-            )
+            ),
+            "offset": ToolParameterSchema(
+                type="integer",
+                description="Pagination offset (default 0)",
+                default=0
+            ),
         },
         required_parameters=[]
     )
 
     async def execute(self, params: dict[str, Any], db: "AsyncSession", user: "User") -> ToolResult:
+        from sqlalchemy import and_, func, or_, select
+        from sqlalchemy.orm import aliased
+        from app.models.candidate import Candidate
+        from app.models.candidate_assignment import CandidateAssignment
+        from app.models.candidate_screening import CandidateScreening
+        from app.models.user import User as UserModel
+
         try:
             repo = CandidateRepository(db)
-            include_stats = params.get("include_stats", False)
+            include_stats = bool(params.get("include_stats", False))
             query = params.get("query")
-            limit = params.get("limit", 10)
+            scr_filter = (params.get("screening_status") or "").strip()
+            asg_filter = (params.get("assignment_status") or "").strip().lower()
+            assigned_to = (params.get("assigned_to") or "").strip()
+            try:
+                limit = max(1, min(int(params.get("limit") or 10), 50))
+            except (TypeError, ValueError):
+                limit = 10
+            try:
+                offset = max(0, int(params.get("offset") or 0))
+            except (TypeError, ValueError):
+                offset = 0
 
-            result_data = {}
-            message_parts = []
+            has_filters = bool(query or scr_filter or asg_filter or assigned_to)
+            result_data: dict[str, Any] = {}
+            message_parts: list[str] = []
 
-            # 1. Fetch Stats if requested
-            if include_stats or not query:
+            # 1. Fetch Stats if requested or unfiltered
+            if include_stats or not has_filters:
                 stats = await repo.get_stats()
                 result_data["stats"] = stats
                 message_parts.append(f"Total: {stats.get('total', 0)}")
                 message_parts.append(f"Today: {stats.get('today_count', 0)}")
 
-            # 2. Fetch records if query provided or as a preview
-            candidates, total_matching = await repo.get_multi(
-                search=query,
-                limit=limit
+            # 2. Filtered query with screening & sourcing assignment attribution
+            asg_user = aliased(UserModel)
+            conds = [Candidate.is_deleted == False]
+
+            if query:
+                pat = f"%{query.strip()}%"
+                conds.append(
+                    or_(
+                        Candidate.name.ilike(pat),
+                        Candidate.email.ilike(pat),
+                        Candidate.phone.ilike(pat),
+                        Candidate.city.ilike(pat),
+                    )
+                )
+
+            scr_low = scr_filter.lower()
+            if scr_low in ("not_screened", "not screened", "unscreened"):
+                conds.append(CandidateScreening.id.is_(None))
+            elif scr_low == "screened":
+                conds.append(CandidateScreening.id.is_not(None))
+            elif scr_low:
+                conds.append(func.lower(func.coalesce(CandidateScreening.status, "")) == scr_low)
+
+            if asg_filter == "assigned":
+                conds.append(CandidateAssignment.user_id.is_not(None))
+            elif asg_filter == "unassigned":
+                conds.append(CandidateAssignment.user_id.is_(None))
+
+            if assigned_to:
+                terms = [t.strip() for t in assigned_to.split(",") if t.strip()]
+                if terms:
+                    per_term = []
+                    for term in terms:
+                        tp = f"%{term}%"
+                        per_term.append(
+                            or_(
+                                asg_user.full_name.ilike(tp),
+                                asg_user.username.ilike(tp),
+                                asg_user.email.ilike(tp),
+                            )
+                        )
+                    conds.append(or_(*per_term))
+
+            base_joins = (
+                select(
+                    Candidate,
+                    CandidateScreening.id,
+                    CandidateScreening.status,
+                    CandidateAssignment.user_id,
+                    CandidateAssignment.assigned_at,
+                    asg_user.full_name,
+                    asg_user.email,
+                )
+                .outerjoin(
+                    CandidateScreening,
+                    and_(
+                        CandidateScreening.candidate_id == Candidate.id,
+                        CandidateScreening.is_deleted == False,
+                    ),
+                )
+                .outerjoin(
+                    CandidateAssignment,
+                    and_(
+                        CandidateAssignment.candidate_id == Candidate.id,
+                        CandidateAssignment.is_deleted == False,
+                    ),
+                )
+                .outerjoin(asg_user, asg_user.id == CandidateAssignment.user_id)
+                .where(and_(*conds))
             )
-            
-            result_data["candidates"] = [
-                {
-                    "id": c.id,
-                    "name": c.name,
-                    "city": c.city,
-                    "gender": c.gender,
-                    "email": c.email,
-                    "phone": c.phone,
-                    "created_at": str(c.created_at)
-                }
-                for c in candidates
-            ]
+
+            count_stmt = (
+                select(func.count(Candidate.id))
+                .outerjoin(
+                    CandidateScreening,
+                    and_(
+                        CandidateScreening.candidate_id == Candidate.id,
+                        CandidateScreening.is_deleted == False,
+                    ),
+                )
+                .outerjoin(
+                    CandidateAssignment,
+                    and_(
+                        CandidateAssignment.candidate_id == Candidate.id,
+                        CandidateAssignment.is_deleted == False,
+                    ),
+                )
+                .outerjoin(asg_user, asg_user.id == CandidateAssignment.user_id)
+                .where(and_(*conds))
+            )
+
+            total_matching = (await db.execute(count_stmt)).scalar() or 0
+            rows = (
+                await db.execute(
+                    base_joins.order_by(Candidate.created_at.desc(), Candidate.id.desc())
+                    .offset(offset)
+                    .limit(limit)
+                )
+            ).all()
+
+            candidates_out = []
+            for c, scr_id, scr_status, asg_uid, asg_at, asg_name, asg_email in rows:
+                reg_date = c.created_at.strftime("%Y-%m-%d") if c.created_at else None
+                candidates_out.append(
+                    {
+                        "id": c.id,
+                        "name": c.name,
+                        "city": c.city,
+                        "gender": c.gender,
+                        "email": c.email,
+                        "phone": c.phone,
+                        "created_at": str(c.created_at),
+                        "registered_date": reg_date,
+                        "screening_status": (scr_status or "In Progress") if scr_id is not None else "Not Screened",
+                        "assignment_status": "Assigned" if asg_uid is not None else "Unassigned",
+                        "assigned_to_id": asg_uid,
+                        "assigned_to_name": asg_name,
+                        "assigned_to_email": asg_email,
+                        "assigned_at": str(asg_at) if asg_at else None,
+                    }
+                )
+
+            result_data["candidates"] = candidates_out
             result_data["total_matching"] = total_matching
+            result_data["offset"] = offset
+            result_data["limit"] = limit
+            result_data["has_more"] = (offset + len(candidates_out)) < total_matching
 
             if query:
                 message_parts.append(f"Found {total_matching} candidates matching '{query}'.")
-            
+            elif has_filters:
+                message_parts.append(f"Found {total_matching} matching candidate(s) (offset={offset}).")
+
             # If we fetched stats, build a very explicit message
             if "stats" in result_data:
                 s = result_data["stats"]
                 message_parts.append(f"TOTAL_REGISTERED_CANDIDATES: {s.get('total', 0)}")
                 message_parts.append(f"NEW_TODAY: {s.get('today_count', 0)}")
                 message_parts.append(f"GENDER: Male({s.get('male', 0)}), Female({s.get('female', 0)}), Others({s.get('others', 0)})")
-                
+
                 # Add a high-priority summary for the LLM synthesis logic
                 result_data["REVEAL_DATA"] = f"ACTUAL_CANDIDATE_COUNT: {s.get('total', 0)}"
 

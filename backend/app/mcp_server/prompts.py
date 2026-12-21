@@ -48,7 +48,7 @@ PROMPTS_CATALOG: list[dict[str, Any]] = [
         "arguments": [
             {
                 "name": "module",
-                "description": "Module name (e.g. screening, counseling, candidates, documents, training_batches, training_allocations, attendance, mock_interviews, placement_mappings, placement_interviews, placement_offers, dsr_entries, crm_leads, crm_deals, crm_tasks, tickets)",
+                "description": "Module name (e.g. screening, unscreened_candidates, counseling, candidates, documents, training_batches, training_allocations, attendance, mock_interviews, placement_mappings, placement_interviews, placement_offers, dsr_entries, crm_leads, crm_deals, crm_tasks, tickets)",
                 "required": True,
             },
             {

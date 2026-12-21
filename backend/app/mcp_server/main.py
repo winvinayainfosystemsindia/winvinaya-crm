@@ -121,8 +121,10 @@ async def _dispatch_jsonrpc_message(
                         "`aggregate_module_field` (scans up to 25,000 rows without the 50-row cap), "
                         "and `get_activity_audit_logs`. "
                         "`get_screening_funnel` also returns `screening_by_reason`, "
-                        "`rejected_reason_summary`, `rejected_reason_by_staff`, and "
-                        "`in_progress_reason_by_staff`."
+                        "`rejected_reason_summary`, `rejected_reason_by_staff`, "
+                        "`in_progress_reason_by_staff`, `unscreened_summary`, and `unscreened_by_staff`. "
+                        "Use `search_candidates(screening_status='not_screened', assignment_status='assigned'|'unassigned')` "
+                        "or module `'unscreened_candidates'` for individual not-screened candidate lists with registration dates."
                     ),
                 },
             }, session_id

@@ -51,6 +51,7 @@ GLOSSARY_DATA: dict[str, Any] = {
     ],
     "auditable_modules": {
         "screening": "candidate_screenings.screened_by_id -> users.id",
+        "unscreened_candidates": "candidate_assignments.user_id -> users.id (sourcing owner; NULL = no staff assigned)",
         "counseling": "candidate_counseling.counselor_id -> users.id (fallback: counselor_name)",
         "candidates": "candidate_assignments.user_id -> users.id (sourcing owner)",
         "documents": "candidate_documents.uploaded_by_id -> users.id",
