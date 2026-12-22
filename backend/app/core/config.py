@@ -168,12 +168,24 @@ class Settings(BaseSettings):
         "https://chatgpt.com/aip/*,"
         "https://platform.openai.com/*,"
         "https://oauth-redirect.googleusercontent.com/r/*,"
+        "https://oauth-redirect.googleusercontent.com/a/*,"
+        "https://oauth-redirect-sandbox.googleusercontent.com/r/*,"
+        "https://oauth-redirect-sandbox.googleusercontent.com/a/*,"
+        "https://oauth-redirect-test.googleusercontent.com/r/*,"
+        "https://oauth-redirect-test.googleusercontent.com/a/*,"
+        "https://oauth-redirect-testing.googleusercontent.com/r/*,"
+        "https://oauth-redirect-testing.googleusercontent.com/a/*,"
+        "https://oauth-redirect-autopush.googleusercontent.com/r/*,"
+        "https://oauth-redirect-autopush.googleusercontent.com/a/*,"
         "https://vertexaisearch.cloud.google.com/oauth-redirect,"
         "https://gemini.google.com/*,"
         "http://localhost,"
         "http://127.0.0.1"
     )
     MCP_EXTRA_REDIRECT_URIS: str = ""
+    MCP_STATIC_CLIENT_ID: Optional[str] = None
+    MCP_STATIC_CLIENT_SECRET: Optional[str] = None
+    MCP_STATIC_CLIENT_NAME: str = "WinVinaya MIS Connector"
     
     model_config = SettingsConfigDict(
         env_file=os.getenv("ENV_FILE", ".env"),

@@ -6,6 +6,7 @@ Reads settings directly from `app.core.config.settings` (which assembles
 """
 
 import os
+import secrets
 from typing import List
 from urllib.parse import urlparse
 
@@ -17,7 +18,7 @@ class MCPSettings:
 
     def __init__(self) -> None:
         self.SERVER_NAME: str = "winvinaya-mis-mcp"
-        self.SERVER_VERSION: str = "1.5.0"
+        self.SERVER_VERSION: str = "1.5.2"
 
         self.MCP_ISSUER_URL: str = (
             os.getenv("MCP_ISSUER_URL") or settings.MCP_ISSUER_URL
@@ -72,6 +73,52 @@ class MCPSettings:
                 if item and item not in merged:
                     merged.append(item)
         self.MCP_ALLOWED_REDIRECT_URIS: List[str] = merged
+
+        raw_static_id = (
+            os.getenv("MCP_STATIC_CLIENT_ID")
+            if os.getenv("MCP_STATIC_CLIENT_ID") is not None
+            else getattr(settings, "MCP_STATIC_CLIENT_ID", None)
+        )
+        raw_static_secret = (
+            os.getenv("MCP_STATIC_CLIENT_SECRET")
+            if os.getenv("MCP_STATIC_CLIENT_SECRET") is not None
+            else getattr(settings, "MCP_STATIC_CLIENT_SECRET", None)
+        )
+        raw_static_name = (
+            os.getenv("MCP_STATIC_CLIENT_NAME")
+            or getattr(settings, "MCP_STATIC_CLIENT_NAME", None)
+            or "WinVinaya MIS Connector"
+        )
+        self.MCP_STATIC_CLIENT_ID: str | None = (
+            raw_static_id.strip() if isinstance(raw_static_id, str) and raw_static_id.strip() else None
+        )
+        self.MCP_STATIC_CLIENT_SECRET: str | None = (
+            raw_static_secret.strip()
+            if isinstance(raw_static_secret, str) and raw_static_secret.strip()
+            else None
+        )
+        self.MCP_STATIC_CLIENT_NAME: str = str(raw_static_name).strip()
+
+    def is_static_client(self, client_id: str) -> bool:
+        """Return True iff `client_id` matches the configured static OAuth client."""
+        if not self.MCP_STATIC_CLIENT_ID or not client_id:
+            return False
+        return secrets.compare_digest(client_id, self.MCP_STATIC_CLIENT_ID)
+
+    def has_static_client_secret(self) -> bool:
+        """Return True iff both static client_id and client_secret are configured."""
+        return bool(self.MCP_STATIC_CLIENT_ID and self.MCP_STATIC_CLIENT_SECRET)
+
+    def verify_static_client_secret(self, client_id: str, client_secret: str) -> bool:
+        """Verify credentials for the configured static OAuth client."""
+        if not self.is_static_client(client_id):
+            return False
+        if self.MCP_STATIC_CLIENT_SECRET:
+            return bool(client_secret) and secrets.compare_digest(
+                client_secret,
+                self.MCP_STATIC_CLIENT_SECRET,
+            )
+        return True
 
     def issuer_for_request(self, base_url: str | None = None) -> str:
         """Return issuer URL derived from incoming request host or configured MCP_ISSUER_URL."""

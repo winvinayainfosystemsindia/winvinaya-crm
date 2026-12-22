@@ -90,8 +90,15 @@ def test_redirect_uri_allow_list_multi_client():
         "https://chatgpt.com/connector/oauth/abc123",
         "https://chatgpt.com/aip/g-123/oauth/callback",
         "https://platform.openai.com/apps-manage/oauth",
-        # Google Gemini
-        "https://oauth-redirect.googleusercontent.com/r/user-xyz",
+        # Google Gemini (all 6+ DCR variants)
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-9f7a7df7afd6f655c2014624",
+        "https://oauth-redirect.googleusercontent.com/a/app-123",
+        "https://oauth-redirect-sandbox.googleusercontent.com/r/user-xyz",
+        "https://oauth-redirect-sandbox.googleusercontent.com/a/app-123",
+        "https://oauth-redirect-test.googleusercontent.com/r/user-xyz",
+        "https://oauth-redirect-test.googleusercontent.com/a/app-123",
+        "https://oauth-redirect-testing.googleusercontent.com/r/user-xyz",
+        "https://oauth-redirect-autopush.googleusercontent.com/a/app-123",
         "https://vertexaisearch.cloud.google.com/oauth-redirect",
         "https://gemini.google.com/oauth/callback",
         # Local development
@@ -130,7 +137,7 @@ async def test_discovery_endpoints_and_protocol_negotiation(mcp_client: AsyncCli
     health = await mcp_client.get("/mcp/health")
     assert health.status_code == 200
     hbody = health.json()
-    assert hbody["version"] == "1.5.0"
+    assert hbody["version"] == "1.5.2"
     assert "Google Gemini" in hbody["supported_clients"]
     assert "ChatGPT" in hbody["supported_clients"]
 
@@ -344,11 +351,19 @@ async def test_chatgpt_client_secret_basic_flow(mcp_client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_gemini_client_secret_post_flow(mcp_client: AsyncClient):
-    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/winvinaya-gemini-1"
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-9f7a7df7afd6f655c2014624"
+    gemini_redirect_uris = [
+        redirect_uri,
+        "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-9f7a7df7afd6f655c2014624",
+        "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-9f7a7df7afd6f655c2014624",
+        "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-9f7a7df7afd6f655c2014624",
+        "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-9f7a7df7afd6f655c2014624",
+        "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-9f7a7df7afd6f655c2014624",
+    ]
     reg = await mcp_client.post(
         "/mcp/register",
         json={
-            "redirect_uris": [redirect_uri],
+            "redirect_uris": gemini_redirect_uris,
             "token_endpoint_auth_method": "client_secret_post",
         },
     )
@@ -405,3 +420,149 @@ async def test_gemini_client_secret_post_flow(mcp_client: AsyncClient):
     )
     assert tok.status_code == 200
     assert tok.json()["access_token"]
+
+
+@pytest.mark.asyncio
+async def test_static_client_id_and_secret_gemini_with_and_without_pkce(
+    mcp_client: AsyncClient,
+    monkeypatch,
+):
+    static_id = "wvmcp_static_test_id"
+    static_secret = "wvmcp_static_test_secret"
+    monkeypatch.setattr(mcp_settings, "MCP_STATIC_CLIENT_ID", static_id)
+    monkeypatch.setattr(mcp_settings, "MCP_STATIC_CLIENT_SECRET", static_secret)
+
+    gemini_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-9f7a7df7afd6f655c2014624"
+
+    # 1. Static client WITH PKCE S256 + Basic Auth
+    verifier = "static_pkce_verifier_" + ("k" * 35)
+    challenge = compute_pkce_s256_challenge(verifier)
+
+    page = await mcp_client.get(
+        "/mcp/authorize",
+        params={
+            "response_type": "code",
+            "client_id": static_id,
+            "redirect_uri": gemini_uri,
+            "state": "st1",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+    )
+    assert page.status_code == 200
+    assert "Google Gemini" in page.text
+
+    auth = await mcp_client.post(
+        "/mcp/authorize",
+        data={
+            "email": "admin@winvinaya.com",
+            "password": "AdminPass@123",
+            "client_id": static_id,
+            "redirect_uri": gemini_uri,
+            "state": "st1",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+        follow_redirects=False,
+    )
+    assert auth.status_code == 302
+    code = parse_qs(urlparse(auth.headers["location"]).query)["code"][0]
+
+    bad_b64 = base64.b64encode(f"{static_id}:wrong".encode("utf-8")).decode("ascii")
+    bad = await mcp_client.post(
+        "/mcp/token",
+        headers={"Authorization": f"Basic {bad_b64}"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": gemini_uri,
+            "code_verifier": verifier,
+        },
+    )
+    assert bad.status_code == 401
+    assert bad.json()["error"] == "invalid_client"
+
+    good_b64 = base64.b64encode(f"{static_id}:{static_secret}".encode("utf-8")).decode("ascii")
+    ok = await mcp_client.post(
+        "/mcp/token",
+        headers={"Authorization": f"Basic {good_b64}"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": gemini_uri,
+            "code_verifier": verifier,
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.json()["access_token"]
+
+    # 2. Static confidential client WITHOUT PKCE + form client_secret + refresh rotation
+    no_pkce_page = await mcp_client.get(
+        "/mcp/authorize",
+        params={
+            "response_type": "code",
+            "client_id": static_id,
+            "redirect_uri": gemini_uri,
+            "state": "st2",
+        },
+    )
+    assert no_pkce_page.status_code == 200
+
+    no_pkce_auth = await mcp_client.post(
+        "/mcp/authorize",
+        data={
+            "email": "admin@winvinaya.com",
+            "password": "AdminPass@123",
+            "client_id": static_id,
+            "redirect_uri": gemini_uri,
+            "state": "st2",
+        },
+        follow_redirects=False,
+    )
+    assert no_pkce_auth.status_code == 302
+    code2 = parse_qs(urlparse(no_pkce_auth.headers["location"]).query)["code"][0]
+
+    missing_sec = await mcp_client.post(
+        "/mcp/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code2,
+            "client_id": static_id,
+            "redirect_uri": gemini_uri,
+        },
+    )
+    assert missing_sec.status_code == 401
+    assert missing_sec.json()["error"] == "invalid_client"
+
+    ok2 = await mcp_client.post(
+        "/mcp/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code2,
+            "client_id": static_id,
+            "client_secret": static_secret,
+            "redirect_uri": gemini_uri,
+        },
+    )
+    assert ok2.status_code == 200
+    rt2 = ok2.json()["refresh_token"]
+
+    refreshed = await mcp_client.post(
+        "/mcp/token",
+        headers={"Authorization": f"Basic {good_b64}"},
+        data={"grant_type": "refresh_token", "refresh_token": rt2},
+    )
+    assert refreshed.status_code == 200
+    assert refreshed.json()["access_token"]
+
+    # 3. Non-static public client WITHOUT PKCE must STILL be rejected
+    public_reject = await mcp_client.get(
+        "/mcp/authorize",
+        params={
+            "response_type": "code",
+            "client_id": "some_unknown_public_client",
+            "redirect_uri": gemini_uri,
+            "state": "st3",
+        },
+    )
+    assert public_reject.status_code == 400

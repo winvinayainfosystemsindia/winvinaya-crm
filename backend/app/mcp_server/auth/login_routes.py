@@ -12,6 +12,7 @@ Serves:
 
 import base64
 import html
+import logging
 import secrets
 from urllib.parse import parse_qsl, unquote_plus, urlencode, urlparse, urlunparse
 
@@ -39,6 +40,7 @@ from app.mcp_server.db import get_mcp_auth_db
 from app.mcp_server.guard import is_user_allowed_mcp
 from app.models.user import User
 
+logger = logging.getLogger(__name__)
 oauth_router = APIRouter(tags=["MCP OAuth 2.1"])
 
 
@@ -60,10 +62,9 @@ def _infer_client_display_name(redirect_uri: str, client_name: str | None = None
         return "Claude (claude.ai)"
     if host in ("chatgpt.com", "chat.openai.com", "platform.openai.com"):
         return "ChatGPT (chatgpt.com)"
-    if host in (
-        "gemini.google.com",
-        "oauth-redirect.googleusercontent.com",
-        "vertexaisearch.cloud.google.com",
+    if (
+        host in ("gemini.google.com", "vertexaisearch.cloud.google.com")
+        or (host.startswith("oauth-redirect") and host.endswith(".googleusercontent.com"))
     ):
         return "Google Gemini"
     return "AI Assistant (MCP Client)"
@@ -273,6 +274,12 @@ async def dynamic_client_registration(
         client_info = await register_oauth_client(auth_db, payload)
         return JSONResponse(status_code=status.HTTP_201_CREATED, content=client_info)
     except ValueError as e:
+        logger.warning(
+            "MCP DCR rejected redirect_uris=%s client_name=%s: %s",
+            payload.get("redirect_uris"),
+            payload.get("client_name"),
+            e,
+        )
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={"error": "invalid_redirect_uri", "error_description": str(e)},
@@ -297,23 +304,40 @@ async def authorize_get(
     if response_type != "code":
         return HTMLResponse("Unsupported response_type", status_code=status.HTTP_400_BAD_REQUEST)
     if not redirect_uri or not mcp_settings.is_redirect_uri_allowed(redirect_uri):
+        logger.warning("MCP authorize rejected redirect_uri=%s client_id=%s", redirect_uri, client_id)
         return HTMLResponse("Invalid or disallowed redirect_uri", status_code=status.HTTP_400_BAD_REQUEST)
-    if not code_challenge or code_challenge_method.upper() != "S256":
+
+    is_confidential_static = (
+        mcp_settings.is_static_client(client_id) and mcp_settings.has_static_client_secret()
+    )
+    if code_challenge:
+        if code_challenge_method.upper() != "S256":
+            return HTMLResponse("PKCE S256 code_challenge is required", status_code=status.HTTP_400_BAD_REQUEST)
+        effective_challenge = code_challenge
+        effective_method = "S256"
+    elif is_confidential_static:
+        effective_challenge = ""
+        effective_method = "none"
+    else:
         return HTMLResponse("PKCE S256 code_challenge is required", status_code=status.HTTP_400_BAD_REQUEST)
 
     client_row = await get_oauth_client(auth_db, client_id)
-    client_name = _infer_client_display_name(
-        redirect_uri,
-        client_row.client_name if client_row else None,
-    )
+    if client_row and client_row.client_name:
+        explicit_name = client_row.client_name
+    elif mcp_settings.is_static_client(client_id):
+        inferred = _infer_client_display_name(redirect_uri, None)
+        explicit_name = inferred if inferred != "AI Assistant (MCP Client)" else mcp_settings.MCP_STATIC_CLIENT_NAME
+    else:
+        explicit_name = None
+    client_name = _infer_client_display_name(redirect_uri, explicit_name)
 
     return HTMLResponse(
         _render_login_html(
             client_id=client_id,
             redirect_uri=redirect_uri,
             state=state,
-            code_challenge=code_challenge,
-            code_challenge_method=code_challenge_method,
+            code_challenge=effective_challenge,
+            code_challenge_method=effective_method,
             scope=scope,
             resource=resource,
             client_name=client_name,
@@ -329,22 +353,39 @@ async def authorize_post(
     client_id: str = Form(...),
     redirect_uri: str = Form(...),
     state: str = Form(""),
-    code_challenge: str = Form(...),
+    code_challenge: str = Form(""),
     code_challenge_method: str = Form("S256"),
     scope: str = Form("mcp:read"),
     resource: str = Form(""),
     auth_db: AsyncSession = Depends(get_mcp_auth_db),
 ):
     if not redirect_uri or not mcp_settings.is_redirect_uri_allowed(redirect_uri):
+        logger.warning("MCP authorize rejected redirect_uri=%s client_id=%s", redirect_uri, client_id)
         return HTMLResponse("Invalid or disallowed redirect_uri", status_code=status.HTTP_400_BAD_REQUEST)
-    if not code_challenge or code_challenge_method.upper() != "S256":
+
+    is_confidential_static = (
+        mcp_settings.is_static_client(client_id) and mcp_settings.has_static_client_secret()
+    )
+    if code_challenge:
+        if code_challenge_method.upper() != "S256":
+            return HTMLResponse("PKCE S256 code_challenge is required", status_code=status.HTTP_400_BAD_REQUEST)
+        effective_challenge = code_challenge
+        effective_method = "S256"
+    elif is_confidential_static:
+        effective_challenge = ""
+        effective_method = "none"
+    else:
         return HTMLResponse("PKCE S256 code_challenge is required", status_code=status.HTTP_400_BAD_REQUEST)
 
     client_row = await get_oauth_client(auth_db, client_id)
-    display_client_name = _infer_client_display_name(
-        redirect_uri,
-        client_row.client_name if client_row else None,
-    )
+    if client_row and client_row.client_name:
+        explicit_name = client_row.client_name
+    elif mcp_settings.is_static_client(client_id):
+        inferred = _infer_client_display_name(redirect_uri, None)
+        explicit_name = inferred if inferred != "AI Assistant (MCP Client)" else mcp_settings.MCP_STATIC_CLIENT_NAME
+    else:
+        explicit_name = None
+    display_client_name = _infer_client_display_name(redirect_uri, explicit_name)
 
     stmt = select(User).where(
         func.lower(User.email) == email.strip().lower(),
@@ -405,8 +446,8 @@ async def authorize_post(
         client_id=client_id,
         user_id=user.id,
         redirect_uri=redirect_uri,
-        code_challenge=code_challenge,
-        code_challenge_method=code_challenge_method,
+        code_challenge=effective_challenge,
+        code_challenge_method=effective_method,
         scope=scope or "mcp:read",
         resource=resource or _issuer_url(request),
     )
@@ -441,9 +482,21 @@ async def token_endpoint(
     client_ip = request.client.host if request.client else None
     user_agent = request.headers.get("user-agent")
 
-    # Authenticate confidential clients (client_secret_basic / client_secret_post);
+    # Authenticate confidential clients (env static client OR DCR client_secret_basic / post);
     # public PKCE clients (token_endpoint_auth_method='none', e.g. Claude) pass unchanged.
-    if client_id:
+    static_secret_verified = False
+    if client_id and mcp_settings.is_static_client(client_id):
+        if not mcp_settings.verify_static_client_secret(client_id, client_secret):
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={
+                    "error": "invalid_client",
+                    "error_description": "Invalid client credentials",
+                },
+                headers={"WWW-Authenticate": 'Basic realm="mcp"'},
+            )
+        static_secret_verified = mcp_settings.has_static_client_secret()
+    elif client_id:
         client_row = await get_oauth_client(auth_db, client_id)
         if client_row and client_row.client_secret_hash:
             if not client_secret or not secrets.compare_digest(
@@ -464,7 +517,7 @@ async def token_endpoint(
             code = str(data.get("code") or "")
             redirect_uri = str(data.get("redirect_uri") or "")
             code_verifier = str(data.get("code_verifier") or "")
-            if not code or not code_verifier:
+            if not code or (not code_verifier and not static_secret_verified):
                 return JSONResponse(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     content={"error": "invalid_request", "error_description": "Missing code or code_verifier"},
@@ -478,6 +531,7 @@ async def token_endpoint(
                 code_verifier=code_verifier,
                 client_ip=client_ip,
                 user_agent=user_agent,
+                allow_no_pkce=static_secret_verified,
             )
             return JSONResponse(
                 content={

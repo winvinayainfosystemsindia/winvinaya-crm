@@ -123,6 +123,7 @@ async def exchange_authorization_code(
     code_verifier: str,
     client_ip: str | None = None,
     user_agent: str | None = None,
+    allow_no_pkce: bool = False,
 ) -> Tuple[str, str, int, str]:
     """Validate and consume an authorization code, returning (access, refresh, expires_in, scope)."""
     code_hash = hash_secret(code)
@@ -149,7 +150,10 @@ async def exchange_authorization_code(
     if redirect_uri and auth_code.redirect_uri != redirect_uri:
         raise ValueError("invalid_grant: redirect_uri mismatch")
 
-    if not verify_pkce(code_verifier, auth_code.code_challenge, auth_code.code_challenge_method):
+    if auth_code.code_challenge == "" and auth_code.code_challenge_method == "none":
+        if not allow_no_pkce:
+            raise ValueError("invalid_grant: PKCE verification failed")
+    elif not verify_pkce(code_verifier, auth_code.code_challenge, auth_code.code_challenge_method):
         raise ValueError("invalid_grant: PKCE verification failed")
 
     # Mark code as used immediately
