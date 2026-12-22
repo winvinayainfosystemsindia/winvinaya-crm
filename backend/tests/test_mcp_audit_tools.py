@@ -903,10 +903,10 @@ async def test_aggregate_module_field_full_dataset_over_50_rejected(seeded_env):
 async def test_mcp_version_and_health_tool_inventory():
     import json
 
-    assert mcp_settings.SERVER_VERSION == "1.4.0"
+    assert mcp_settings.SERVER_VERSION == "1.5.0"
     resp = await mcp_health()
     body = json.loads(resp.body.decode("utf-8"))
-    assert body["version"] == "1.4.0"
+    assert body["version"] == "1.5.0"
     assert body["tool_count"] == 27
     assert "aggregate_module_field" in body["tools"]
     assert "audit_module_data" in body["tools"]

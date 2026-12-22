@@ -10,8 +10,10 @@ Serves:
 - `POST /mcp/revoke` (Token revocation)
 """
 
+import base64
 import html
-from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
+import secrets
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlparse, urlunparse
 
 from fastapi import APIRouter, Depends, Form, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -28,6 +30,7 @@ from app.mcp_server.auth.provider import (
 from app.mcp_server.auth.tokens import (
     create_authorization_code,
     exchange_authorization_code,
+    hash_secret,
     revoke_token,
     rotate_refresh_token,
 )
@@ -49,6 +52,41 @@ def _issuer_url(request: Request) -> str:
     return mcp_settings.issuer_for_request(_request_base_url(request))
 
 
+def _infer_client_display_name(redirect_uri: str, client_name: str | None = None) -> str:
+    if client_name and client_name.strip():
+        return client_name.strip()
+    host = (urlparse(redirect_uri).hostname or "").lower()
+    if host in ("claude.ai", "claude.com"):
+        return "Claude (claude.ai)"
+    if host in ("chatgpt.com", "chat.openai.com", "platform.openai.com"):
+        return "ChatGPT (chatgpt.com)"
+    if host in (
+        "gemini.google.com",
+        "oauth-redirect.googleusercontent.com",
+        "vertexaisearch.cloud.google.com",
+    ):
+        return "Google Gemini"
+    return "AI Assistant (MCP Client)"
+
+
+def _extract_basic_auth(request: Request) -> tuple[str | None, str | None]:
+    """Parse HTTP Basic Auth header per RFC 6749 §2.3.1 (client_secret_basic)."""
+    auth_header = request.headers.get("authorization") or ""
+    if not auth_header.lower().startswith("basic "):
+        return None, None
+    encoded = auth_header[6:].strip()
+    if not encoded:
+        return None, None
+    try:
+        decoded = base64.b64decode(encoded).decode("utf-8")
+    except Exception:
+        return None, None
+    if ":" not in decoded:
+        return None, None
+    raw_id, raw_secret = decoded.split(":", 1)
+    return unquote_plus(raw_id), unquote_plus(raw_secret)
+
+
 def _render_login_html(
     *,
     client_id: str,
@@ -58,7 +96,7 @@ def _render_login_html(
     code_challenge_method: str,
     scope: str,
     resource: str,
-    client_name: str = "Claude (claude.ai)",
+    client_name: str = "AI Assistant (MCP Client)",
     error_message: str | None = None,
 ) -> str:
     error_block = ""
@@ -71,7 +109,7 @@ def _render_login_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>WinVinaya MIS — Connect to Claude</title>
+  <title>WinVinaya MIS — Connect MCP Client</title>
   <style>
     body {{
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -209,6 +247,9 @@ async def oauth_protected_resource_metadata(request: Request) -> JSONResponse:
 @oauth_router.get("/.well-known/oauth-authorization-server")
 @oauth_router.get("/.well-known/oauth-authorization-server/mcp")
 @oauth_router.get("/mcp/.well-known/oauth-authorization-server")
+@oauth_router.get("/.well-known/openid-configuration")
+@oauth_router.get("/.well-known/openid-configuration/mcp")
+@oauth_router.get("/mcp/.well-known/openid-configuration")
 async def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
     return JSONResponse(build_authorization_server_metadata(_issuer_url(request)))
 
@@ -261,7 +302,10 @@ async def authorize_get(
         return HTMLResponse("PKCE S256 code_challenge is required", status_code=status.HTTP_400_BAD_REQUEST)
 
     client_row = await get_oauth_client(auth_db, client_id)
-    client_name = client_row.client_name if client_row and client_row.client_name else "Claude (claude.ai)"
+    client_name = _infer_client_display_name(
+        redirect_uri,
+        client_row.client_name if client_row else None,
+    )
 
     return HTMLResponse(
         _render_login_html(
@@ -296,6 +340,12 @@ async def authorize_post(
     if not code_challenge or code_challenge_method.upper() != "S256":
         return HTMLResponse("PKCE S256 code_challenge is required", status_code=status.HTTP_400_BAD_REQUEST)
 
+    client_row = await get_oauth_client(auth_db, client_id)
+    display_client_name = _infer_client_display_name(
+        redirect_uri,
+        client_row.client_name if client_row else None,
+    )
+
     stmt = select(User).where(
         func.lower(User.email) == email.strip().lower(),
         User.is_deleted == False,
@@ -312,6 +362,7 @@ async def authorize_post(
                 code_challenge_method=code_challenge_method,
                 scope=scope,
                 resource=resource,
+                client_name=display_client_name,
                 error_message="Invalid email or password.",
             ),
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -327,6 +378,7 @@ async def authorize_post(
                 code_challenge_method=code_challenge_method,
                 scope=scope,
                 resource=resource,
+                client_name=display_client_name,
                 error_message="Your MIS account is inactive.",
             ),
             status_code=status.HTTP_403_FORBIDDEN,
@@ -342,6 +394,7 @@ async def authorize_post(
                 code_challenge_method=code_challenge_method,
                 scope=scope,
                 resource=resource,
+                client_name=display_client_name,
                 error_message="Access restricted to administrators.",
             ),
             status_code=status.HTTP_403_FORBIDDEN,
@@ -382,9 +435,29 @@ async def token_endpoint(
         data = dict(form)
 
     grant_type = str(data.get("grant_type") or "")
-    client_id = str(data.get("client_id") or "")
+    basic_id, basic_secret = _extract_basic_auth(request)
+    client_id = str(basic_id if basic_id is not None else (data.get("client_id") or ""))
+    client_secret = str(basic_secret if basic_secret is not None else (data.get("client_secret") or ""))
     client_ip = request.client.host if request.client else None
     user_agent = request.headers.get("user-agent")
+
+    # Authenticate confidential clients (client_secret_basic / client_secret_post);
+    # public PKCE clients (token_endpoint_auth_method='none', e.g. Claude) pass unchanged.
+    if client_id:
+        client_row = await get_oauth_client(auth_db, client_id)
+        if client_row and client_row.client_secret_hash:
+            if not client_secret or not secrets.compare_digest(
+                hash_secret(client_secret),
+                client_row.client_secret_hash,
+            ):
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={
+                        "error": "invalid_client",
+                        "error_description": "Invalid client credentials",
+                    },
+                    headers={"WWW-Authenticate": 'Basic realm="mcp"'},
+                )
 
     try:
         if grant_type == "authorization_code":

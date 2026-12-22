@@ -163,9 +163,17 @@ class Settings(BaseSettings):
     MCP_ALLOWED_REDIRECT_URIS: str = (
         "https://claude.ai/api/mcp/auth_callback,"
         "https://claude.com/api/mcp/auth_callback,"
+        "https://chatgpt.com/connector_platform_oauth_redirect,"
+        "https://chatgpt.com/connector/oauth/*,"
+        "https://chatgpt.com/aip/*,"
+        "https://platform.openai.com/*,"
+        "https://oauth-redirect.googleusercontent.com/r/*,"
+        "https://vertexaisearch.cloud.google.com/oauth-redirect,"
+        "https://gemini.google.com/*,"
         "http://localhost,"
         "http://127.0.0.1"
     )
+    MCP_EXTRA_REDIRECT_URIS: str = ""
     
     model_config = SettingsConfigDict(
         env_file=os.getenv("ENV_FILE", ".env"),

@@ -17,7 +17,7 @@ class MCPSettings:
 
     def __init__(self) -> None:
         self.SERVER_NAME: str = "winvinaya-mis-mcp"
-        self.SERVER_VERSION: str = "1.4.0"
+        self.SERVER_VERSION: str = "1.5.0"
 
         self.MCP_ISSUER_URL: str = (
             os.getenv("MCP_ISSUER_URL") or settings.MCP_ISSUER_URL
@@ -62,9 +62,16 @@ class MCPSettings:
         raw_redirects = (
             os.getenv("MCP_ALLOWED_REDIRECT_URIS") or settings.MCP_ALLOWED_REDIRECT_URIS
         )
-        self.MCP_ALLOWED_REDIRECT_URIS: List[str] = [
-            u.strip() for u in raw_redirects.split(",") if u.strip()
-        ]
+        raw_extra = (
+            os.getenv("MCP_EXTRA_REDIRECT_URIS") or getattr(settings, "MCP_EXTRA_REDIRECT_URIS", "")
+        )
+        merged: List[str] = []
+        for source in (raw_redirects, raw_extra):
+            for u in str(source or "").split(","):
+                item = u.strip()
+                if item and item not in merged:
+                    merged.append(item)
+        self.MCP_ALLOWED_REDIRECT_URIS: List[str] = merged
 
     def issuer_for_request(self, base_url: str | None = None) -> str:
         """Return issuer URL derived from incoming request host or configured MCP_ISSUER_URL."""
@@ -73,15 +80,34 @@ class MCPSettings:
         return self.MCP_ISSUER_URL
 
     def is_redirect_uri_allowed(self, redirect_uri: str) -> bool:
-        """Validate a client redirect URI against the allow-list."""
+        """Validate a client redirect URI against the allow-list.
+
+        Supports:
+        - Exact match against any configured entry.
+        - Any port/path on `http://localhost` or `http://127.0.0.1`.
+        - Safe HTTPS path-prefix match for entries ending with `/*` (exact host & port, no `..`).
+        """
         if not redirect_uri:
             return False
         parsed = urlparse(redirect_uri)
         if parsed.scheme not in ("https", "http"):
             return False
+        if ".." in parsed.path:
+            return False
         for allowed in self.MCP_ALLOWED_REDIRECT_URIS:
             if redirect_uri == allowed:
                 return True
+            if allowed.endswith("/*"):
+                allowed_parsed = urlparse(allowed[:-1])
+                if (
+                    parsed.scheme == "https"
+                    and allowed_parsed.scheme == "https"
+                    and parsed.hostname == allowed_parsed.hostname
+                    and parsed.port == allowed_parsed.port
+                    and parsed.path.startswith(allowed_parsed.path)
+                ):
+                    return True
+                continue
             allowed_parsed = urlparse(allowed)
             if (
                 allowed_parsed.hostname in ("localhost", "127.0.0.1")

@@ -27,7 +27,7 @@ from app.mcp_server.resources import (
 )
 from app.models.user import User
 
-SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
+SUPPORTED_PROTOCOL_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 mcp_protocol_router = APIRouter(tags=["MCP Protocol"])
@@ -331,6 +331,7 @@ async def mcp_health() -> JSONResponse:
             "version": mcp_settings.SERVER_VERSION,
             "read_only": True,
             "allowed_roles": mcp_settings.MCP_ALLOWED_ROLES,
+            "supported_clients": ["Claude", "ChatGPT", "Google Gemini", "OAuth 2.1 MCP Clients"],
             "tool_count": len(tools),
             "tools": [t["name"] for t in tools],
         }
@@ -355,10 +356,23 @@ def create_mcp_app() -> FastAPI:
     )
     mcp_app.add_middleware(
         CORSMiddleware,
-        allow_origins=["https://claude.ai", "https://claude.com"],
+        allow_origins=[
+            "https://claude.ai",
+            "https://claude.com",
+            "https://chatgpt.com",
+            "https://chat.openai.com",
+            "https://platform.openai.com",
+            "https://gemini.google.com",
+        ],
         allow_credentials=True,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Mcp-Session-Id", "Accept"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+            "Accept",
+        ],
         expose_headers=["Mcp-Session-Id", "WWW-Authenticate"],
     )
     mcp_app.include_router(oauth_router)

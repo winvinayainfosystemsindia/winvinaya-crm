@@ -58,7 +58,7 @@ async def register_oauth_client(
         if not mcp_settings.is_redirect_uri_allowed(str(uri)):
             raise ValueError(f"invalid_redirect_uri: Redirect URI '{uri}' is not allowed")
 
-    client_name = str(payload.get("client_name") or "Claude MCP Client")[:255]
+    client_name = str(payload.get("client_name") or "MCP Client")[:255]
     grant_types = payload.get("grant_types") or ["authorization_code", "refresh_token"]
     response_types = payload.get("response_types") or ["code"]
     auth_method = str(payload.get("token_endpoint_auth_method") or "none")
